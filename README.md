@@ -150,6 +150,14 @@ Only lend slots to software you trust — and run lending-only services in
 so arbitrary code execution and logged-in personal sessions never share an
 event loop or a Chromium with borrowed browsers.
 
+Worker mode also starts Chromium **directly, without Playwright**: clients
+bring their own Playwright over CDP, so MicroOS doesn't need its driver — a
+Node.js process of ~90 MB that would otherwise run for the life of the
+service. It picks the newest Playwright-installed headless shell
+(`MICROOS_CHROMIUM_EXECUTABLE` to choose one), relaunches it if it exits, and on
+Linux the kernel kills it if MicroOS dies. `MICROOS_BROWSER_DRIVER=playwright`
+restores the old launcher.
+
 ## Browserless reads
 
 `POST /api/read` (token-gated) fetches and reads a page without a browser —
@@ -272,7 +280,7 @@ It prints per-context RAM and how many contexts fit in 2/4/8 GB. Set
 ## Tests
 
 ```bash
-for t in netguard egress_proxy auth mode pool_recovery; do .venv/bin/python app/test_$t.py || break; done
+for t in netguard egress_proxy auth mode pool_recovery direct_chromium; do .venv/bin/python app/test_$t.py || break; done
 ```
 
 `test_egress_proxy` and `test_pool_recovery` drive a real Chromium.
@@ -292,6 +300,8 @@ for t in netguard egress_proxy auth mode pool_recovery; do .venv/bin/python app/
 | `MICROOS_CDP_PORT` | 9333 | Chromium's loopback debugging port |
 | `MICROOS_CHROMIUM_ARGS` | — | extra Chromium flags, shell-quoted |
 | `MICROOS_ALLOW_PRIVATE` | off | allow fetches and browser traffic to private addresses (local dev only) |
+| `MICROOS_BROWSER_DRIVER` | `direct` in worker mode, else `playwright` | how Chromium is started |
+| `MICROOS_CHROMIUM_EXECUTABLE` | newest installed headless shell | Chromium binary for the direct driver |
 | `MICROOS_READ_MAX_BYTES` | 5242880 | most bytes one browserless read downloads |
 | `MICROOS_PROXIES` | — | datacenter proxies to rotate through, per lease |
 | `MICROOS_PROXY_COOLDOWN_S` | 120 | quarantine a failing proxy this many seconds |

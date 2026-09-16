@@ -20,9 +20,13 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from playwright.async_api import Browser, BrowserContext, Page, async_playwright
+from typing import TYPE_CHECKING
 
+from direct_chromium import DirectChromium, direct_mode_enabled
 from egress_proxy import EgressProxy, proxy_enabled
+
+if TYPE_CHECKING:  # Playwright is only imported when it's actually used (not in worker mode).
+    from playwright.async_api import Browser, BrowserContext, Page
 from registry import PROFILES, Registry
 
 VIEWPORT = {"width": 1280, "height": 800}
@@ -64,14 +68,22 @@ class BrowserPool:
         self._stopping = False
         self._recovering: asyncio.Task | None = None
         self.restarts = 0
+        # Worker mode: Chromium runs without a Playwright driver (see direct_chromium.py).
+        self.direct = direct_mode_enabled()
+        self._direct: DirectChromium | None = None
 
     @property
     def healthy(self) -> bool:
         """Chromium is up and accepting contexts."""
+        if self.direct:
+            return self._direct is not None and self._direct.alive
         return self._browser is not None and self._browser.is_connected()
 
     async def start(self) -> None:
-        self._pw = await async_playwright().start()
+        if not self.direct:
+            from playwright.async_api import async_playwright  # noqa: PLC0415
+
+            self._pw = await async_playwright().start()
         if proxy_enabled():
             # Every request Chromium makes -- redirect hops included -- is
             # checked against the private-network policy. See egress_proxy.py.
@@ -82,6 +94,15 @@ class BrowserPool:
         await self._launch()
 
     async def _launch(self) -> None:
+        if self.direct:
+            self._direct = DirectChromium(
+                CDP_PORT,
+                self.egress.server_url if self.egress else None,
+                (VIEWPORT["width"], VIEWPORT["height"]),
+                on_exit=self._on_direct_exit,
+            )
+            await self._direct.start()
+            return
         extra = shlex.split(os.getenv("MICROOS_CHROMIUM_ARGS", ""))
         browser = await self._pw.chromium.launch(
             proxy={"server": self.egress.server_url} if self.egress else None,
@@ -101,6 +122,13 @@ class BrowserPool:
         )
         browser.on("disconnected", self._on_disconnected)
         self._browser = browser
+
+    def _on_direct_exit(self) -> None:
+        if self._stopping:
+            return
+        print("[microos] Chromium disconnected -- relaunching")
+        if not self._recovering or self._recovering.done():
+            self._recovering = asyncio.get_running_loop().create_task(self._recover())
 
     def _on_disconnected(self, browser: Browser) -> None:
         """Chromium crashed or was killed. Without this, every later lease would
@@ -140,6 +168,8 @@ class BrowserPool:
         self._stopping = True
         for sid in list(self._leases):
             await self.release(sid)
+        if self._direct:
+            await self._direct.stop()
         if self._browser:
             await self._browser.close()
         if self._pw:
@@ -158,6 +188,9 @@ class BrowserPool:
                 lease.touch()
                 return lease
 
+            if self.direct:
+                # Worker mode lends the browser over CDP only; spawns are disabled.
+                raise PoolFull("this MicroOS runs in worker mode: browsers are lent over the CDP gateway only")
             if not self.healthy:
                 raise PoolFull("the browser is restarting; try again in a few seconds")
             while self._used() >= self.max:
@@ -256,6 +289,7 @@ class BrowserPool:
             "max": self.max,
             "live": self._used(),
             "healthy": self.healthy,
+            "driver": "direct" if self.direct else "playwright",
             "restarts": self.restarts,
             "internal": len(self._leases),
             "external": len(self._external),
