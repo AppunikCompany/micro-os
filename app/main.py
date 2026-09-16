@@ -50,6 +50,10 @@ pool = BrowserPool(reg, max_contexts=MAX_CONTEXTS)
 gateway = CdpGateway(pool)
 shared = SharedSpace(reg)
 
+# Last agent-readable snapshot per spawn, so /act can map an element ref to
+# its click coordinates without the caller tracking geometry.
+_last_snapshot: dict[str, dict] = {}
+
 # Hot namespaces, LRU-evicted to SQLite. Cold spawns cost nothing in RAM.
 _ns_cache: OrderedDict[str, dict] = OrderedDict()
 
@@ -220,6 +224,7 @@ async def goto(sid: str, req: Request) -> dict:
     except Exception as e:  # noqa: BLE001
         reg.log(sid, "error", str(e)[:400])
         raise HTTPException(502, str(e)[:400]) from e
+    _last_snapshot[sid] = res["snapshot"]
     res["text"] = semantic.render(res["snapshot"], with_text=False)
     return res
 
@@ -230,6 +235,7 @@ async def semantic_view(sid: str) -> dict:
     if sid in pool.active():
         lease = await pool.lease(sid)
         snap = await semantic.snapshot_settled(lease.page)
+        _last_snapshot[sid] = snap
         return {"tier": "browser", "text": semantic.render(snap), "snapshot": snap}
     row = reg.get(sid)
     if not row:
@@ -242,6 +248,68 @@ async def semantic_view(sid: str) -> dict:
         "text": semantic.render(res["snapshot"]),
         "snapshot": res["snapshot"],
     }
+
+
+
+
+@app.post("/api/spawns/{sid}/act")
+async def act(sid: str, req: Request) -> dict:
+    """One high-level browser action, then the updated page view back.
+
+    Actions (JSON body):
+      {"action":"click","ref":N}                click element [N] from the last read
+      {"action":"fill","ref":N,"text":"..."}    click [N] then type text
+      {"action":"type","text":"..."}            type into whatever is focused
+      {"action":"key","key":"Enter"}            press a key (Enter/Tab/Escape/Arrow*/…)
+      {"action":"scroll","dy":600}              scroll the page
+      {"action":"back"} | {"action":"reload"}
+
+    Needs a real browser (open the page with browser=true first). Returns the
+    fresh semantic view so an agent can act -> see -> act.
+    """
+    if not reg.get(sid):
+        raise HTTPException(404, "no such spawn")
+    if sid not in pool.active():
+        raise HTTPException(409, "no live browser for this spawn; goto a page with browser=true first")
+    lease = await pool.lease(sid)
+    pool.pin(sid)
+    body = await req.json()
+    action = str(body.get("action", "")).lower()
+    page = lease.page
+    try:
+        if action in ("click", "fill"):
+            ref = int(body.get("ref", -1))
+            el = next((e for e in _last_snapshot.get(sid, {}).get("elements", []) if e["i"] == ref), None)
+            if not el:
+                raise HTTPException(400, f"no element [{ref}] in the last read; read the page again")
+            await page.mouse.click(el["x"], el["y"])
+            if action == "fill":
+                await page.keyboard.type(str(body.get("text", ""))[:2000], delay=10)
+        elif action == "type":
+            await page.keyboard.type(str(body.get("text", ""))[:2000], delay=10)
+        elif action == "key":
+            await page.keyboard.press(str(body.get("key", "Enter"))[:20])
+        elif action == "scroll":
+            await page.mouse.wheel(0, int(body.get("dy", 600)))
+        elif action == "back":
+            await page.go_back(timeout=30000)
+        elif action == "reload":
+            await page.reload(timeout=30000)
+        else:
+            raise HTTPException(400, f"unknown action {action!r}")
+        await page.wait_for_timeout(400)
+        snap = await semantic.snapshot_settled(page)
+        _last_snapshot[sid] = snap
+        reg.update(sid, url=snap["url"], title=snap.get("title", ""))
+        reg.log(sid, "act", f"{action} {body.get('ref', body.get('key', ''))}")
+        return {"ok": True, "url": snap["url"], "text": semantic.render(snap)}
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001
+        reg.log(sid, "error", f"act {action}: {e}"[:300])
+        raise HTTPException(502, str(e)[:300]) from e
+    finally:
+        pool.pin(sid, -1)
 
 
 # ---- REPL -------------------------------------------------------------

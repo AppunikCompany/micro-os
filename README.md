@@ -211,6 +211,17 @@ down the lease goes direct rather than stall.
 you unblockable. Blocking also uses TLS/browser fingerprint, behaviour and
 CAPTCHAs — a real Chromium helps far more with those than any IP swap.
 
+## Use it from any agent (MCP)
+
+The [`mcp/`](mcp/) connector plugs MicroOS into any MCP agent (Claude Desktop,
+Claude Code, …) as browsing tools — `read_page`, `open`, `act`, `read`, `close`.
+The agent stays tiny; the shared browser does the heavy pages. See
+[mcp/README.md](mcp/README.md).
+
+Or call the HTTP API directly: `POST /api/read` (browserless), and per spawn
+`POST /api/spawns/{id}/goto`, `GET /api/spawns/{id}/semantic`,
+`POST /api/spawns/{id}/act`.
+
 ## Access control
 
 Every request needs the token: `Authorization: Bearer …`, `?token=…`, or the
