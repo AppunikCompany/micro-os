@@ -77,6 +77,16 @@ async def main():
     res = await fast_tier.fetch("https://public.example/", transport=httpx.MockTransport(loop_handler), resolve=resolve)
     check(res.get("error") == "Too many redirects", "redirect loop capped")
 
+    def huge_handler(request: httpx.Request):
+        async def endless():  # async: the client is async
+            chunk = b"<p>" + b"x" * 65_530 + b"</p>"
+            while True:
+                yield chunk
+        return httpx.Response(200, headers={"content-type": "text/html"}, content=endless())
+
+    res = await fast_tier.fetch("https://public.example/", transport=httpx.MockTransport(huge_handler), resolve=resolve)
+    check(res.get("truncated") is True and res.get("bytes") == fast_tier.MAX_BODY_BYTES, f"endless body capped at {fast_tier.MAX_BODY_BYTES} bytes")
+
 
 asyncio.run(main())
 print("ALL PASS" if not fails else f"{fails} FAILED")

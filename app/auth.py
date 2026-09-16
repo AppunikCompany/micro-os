@@ -16,7 +16,7 @@ from __future__ import annotations
 import hmac
 import os
 from http.cookies import SimpleCookie
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlencode
 
 TOKEN = os.getenv("MICROOS_TOKEN", "").strip()
 COOKIE = "microos_token"
@@ -25,6 +25,22 @@ OPEN_PATHS = ("/static/", "/healthz")
 
 def token_enabled() -> bool:
     return bool(TOKEN)
+
+
+def require_configured() -> None:
+    """Fail closed: without a token the REPL is arbitrary code execution for
+    anything that can reach the port, and on Docker or Railway that is every
+    neighbouring service. Only an explicit opt-out runs open."""
+    if TOKEN:
+        return
+    if os.getenv("MICROOS_ALLOW_NO_TOKEN", "").strip() in ("1", "true", "yes"):
+        print("[microos] MICROOS_ALLOW_NO_TOKEN set: running with NO access control (laptop use only)")
+        return
+    raise SystemExit(
+        "MICROOS_TOKEN is not set. Refusing to start: the REPL and browser control would be open "
+        "to anything that can reach this port. Set MICROOS_TOKEN (openssl rand -hex 24), or "
+        "MICROOS_ALLOW_NO_TOKEN=1 for a laptop bound to 127.0.0.1."
+    )
 
 
 def _presented(scope) -> tuple[str, bool]:
@@ -80,9 +96,23 @@ class TokenMiddleware:
             return
 
         if from_query and scope["type"] == "http":
+            cookie = f"{COOKIE}={TOKEN}; Path=/; HttpOnly; SameSite=Strict"
+            if scope.get("method") == "GET":
+                # Set the cookie and bounce to the same URL without ?token, so
+                # the secret doesn't stay in history, bookmarks or Referer.
+                q = [(k, v) for k, vs in parse_qs(scope.get("query_string", b"").decode()).items()
+                     if k != "token" for v in vs]
+                location = scope["path"] + (f"?{urlencode(q)}" if q else "")
+                await send({
+                    "type": "http.response.start",
+                    "status": 303,
+                    "headers": [(b"location", location.encode()), (b"set-cookie", cookie.encode())],
+                })
+                await send({"type": "http.response.body", "body": b""})
+                return
+
             async def send_with_cookie(message):
                 if message["type"] == "http.response.start":
-                    cookie = f"{COOKIE}={TOKEN}; Path=/; HttpOnly; SameSite=Strict"
                     message.setdefault("headers", []).append((b"set-cookie", cookie.encode()))
                 await send(message)
 

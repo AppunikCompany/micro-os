@@ -8,6 +8,7 @@ routed to the browser pool instead.
 
 from __future__ import annotations
 
+import os
 import re
 from urllib.parse import urljoin
 
@@ -17,6 +18,7 @@ from selectolax.parser import HTMLParser
 from netguard import BlockedTarget, assert_public_url, guard_enabled
 
 MAX_REDIRECTS = 5
+MAX_BODY_BYTES = int(os.getenv("MICROOS_READ_MAX_BYTES", str(5 * 1024 * 1024)))
 
 # A complete, honest header set. On the 112-URL sample, 6 sites refused a
 # minimal client but served this one -- free compatibility, no deception.
@@ -160,11 +162,21 @@ async def fetch(
             for _hop in range(MAX_REDIRECTS + 1):
                 if guard:
                     await assert_public_url(current, **guard_kwargs)
-                r = await c.get(current)
-                location = r.headers.get("location")
-                if r.is_redirect and location:
-                    current = urljoin(str(r.url), location)
-                    continue
+                async with c.stream("GET", current) as r:
+                    location = r.headers.get("location")
+                    if r.is_redirect and location:
+                        current = urljoin(str(r.url), location)
+                        continue
+                    # Read at most MAX_BODY_BYTES: a huge or endless response
+                    # must not be able to exhaust the worker's memory.
+                    body = bytearray()
+                    async for chunk in r.aiter_bytes():
+                        body.extend(chunk)
+                        if len(body) >= MAX_BODY_BYTES:
+                            del body[MAX_BODY_BYTES:]
+                            break
+                    content = bytes(body)
+                    encoding = r.encoding or "utf-8"
                 break
             else:
                 return {"verdict": "BLOCKED", "error": "Too many redirects", "ms": int((time.perf_counter() - t0) * 1000)}
@@ -183,12 +195,13 @@ async def fetch(
                 "ms": int((time.perf_counter() - t0) * 1000),
             }
 
-    html = r.text if r.text else ""
+    html = content.decode(encoding, errors="replace")
     snap = _project(html, str(r.url))
     return {
         "verdict": classify(snap, r.status_code, html),
         "snapshot": snap,
         "status": r.status_code,
-        "bytes": len(r.content),
+        "bytes": len(content),
+        "truncated": len(content) >= MAX_BODY_BYTES,
         "ms": int((time.perf_counter() - t0) * 1000),
     }

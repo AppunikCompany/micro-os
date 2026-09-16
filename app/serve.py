@@ -10,7 +10,9 @@ IPV6_V6ONLY off and hand it to uvicorn. Hosts without IPv6 fall back to IPv4.
 
 from __future__ import annotations
 
+import logging
 import os
+import re
 import socket
 import sys
 from pathlib import Path
@@ -32,7 +34,23 @@ def dual_stack_socket(port: int) -> socket.socket:
     return sock
 
 
+class RedactToken(logging.Filter):
+    """Access logs record the query string; never let ?token=<secret> into them."""
+
+    PATTERN = re.compile(r"(token=)[^&\s\"]+")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(self.PATTERN.sub(r"\1***", a) if isinstance(a, str) else a for a in record.args)
+        return True
+
+
 def main() -> None:
+    logging.getLogger("uvicorn.access").addFilter(RedactToken())
+    sys.path.insert(0, str(Path(__file__).parent))
+    import auth  # noqa: PLC0415
+
+    auth.require_configured()  # fail before binding, with a readable message
     port = int(os.getenv("PORT", "8099"))
     sock = dual_stack_socket(port)
     # uvicorn's --app-dir is CLI-only; Config needs the import path set directly.

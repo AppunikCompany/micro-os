@@ -22,8 +22,11 @@ arbitrary code execution on top of your logged-in browser sessions.
 Local, without Docker:
 
 ```bash
-PORT=8099 .venv/bin/python app/serve.py
+MICROOS_TOKEN=$(openssl rand -hex 24) PORT=8099 .venv/bin/python app/serve.py
 ```
+
+MicroOS **refuses to start without `MICROOS_TOKEN`**. On a laptop bound to
+127.0.0.1 you can opt out with `MICROOS_ALLOW_NO_TOKEN=1`.
 
 ## How it works
 
@@ -127,16 +130,25 @@ What's been verified, not assumed:
 - A client that **crashes** mid-run gets its slot back and leaves **zero**
   browser contexts behind: MicroOS tracks every context a lease creates.
 - A full pool returns a clear 429 instead of hanging.
+- If Chromium crashes, it is relaunched automatically; `/healthz` answers 503
+  until it is back, and lease requests wait instead of failing.
 
 Borrowed slots share `MICROOS_MAX_CONTEXTS` with MicroOS's own spawns and are
 never evicted; idle spawns are evicted first to make room, since they can be
 restored from disk and a borrowed browser cannot.
 
-**Security.** The gateway refuses to run without `MICROOS_TOKEN`, and Chromium's
-own debugging port listens on loopback only. The token is a trust boundary
-between MicroOS and your apps, *not* between two apps sharing one MicroOS: a
-CDP connection can see other targets in the browser. Only lend slots to
-software you trust.
+**Security.** Chromium's own debugging port listens on loopback only. The token
+is a trust boundary between MicroOS and your apps, *not* between two apps
+sharing one MicroOS: a CDP connection can see other targets in the browser.
+Only lend slots to software you trust — and run lending-only services in
+**worker mode** so no personal spawns share that browser.
+
+### Worker mode
+
+`MICROOS_MODE=worker` answers only `/healthz`, the lease gateway (`/api/cdp/*`,
+`/cdp/*`, `/l/*`) and `/api/read`. The REPL, spawns and dashboard return 404,
+so arbitrary code execution and logged-in personal sessions never share an
+event loop or a Chromium with borrowed browsers.
 
 ## Browserless reads
 
@@ -150,13 +162,23 @@ content, rather than a guess.
 Every server-side fetch and **every redirect hop** is refused if it points at
 private, loopback, link-local (cloud metadata), CGNAT or `*.internal`
 addresses. This matters when MicroOS runs inside a private network next to
-databases and other services. Set `MICROOS_ALLOW_PRIVATE=1` only for local use
-against dev servers.
+databases and other services.
+
+That includes the **browser**: Chromium is launched behind a local egress proxy
+(`app/egress_proxy.py`) that resolves every host itself, refuses private
+answers, and connects to the address it checked — so redirects, subresources,
+websockets and DNS rebinding can't reach the private network either. A client
+can't route around it: the gateway strips per-context proxy settings. Browserless
+reads download at most `MICROOS_READ_MAX_BYTES`.
+
+Set `MICROOS_ALLOW_PRIVATE=1` only for local use against dev servers (it turns
+both checks off).
 
 ## Access control
 
-Set `MICROOS_TOKEN` and every request needs it: `Authorization: Bearer …`,
-`?token=…`, or the cookie a browser receives on its first `?token=` visit.
+Every request needs the token: `Authorization: Bearer …`, `?token=…`, or the
+cookie a browser receives on its first `?token=` visit (which then redirects to
+the same URL without the token; tokens are also redacted from access logs).
 Loopback binding protects a laptop; it does not protect a Docker or cloud
 private network, where neighbouring services can reach the REPL. `/healthz`
 stays open and reveals only slot counts.
@@ -173,6 +195,7 @@ stays open and reveals only slot counts.
 | variable | value |
 |---|---|
 | `MICROOS_TOKEN` | long random secret, shared with the apps that call MicroOS |
+| `MICROOS_MODE` | `worker` if it only lends browsers to apps |
 | `MICROOS_MAX_CONTEXTS` | `10` for 4 GB (see sizing) |
 | `MICROOS_CDP_LEASE_TTL` | `1800` |
 
@@ -201,22 +224,27 @@ It prints per-context RAM and how many contexts fit in 2/4/8 GB. Set
 ## Tests
 
 ```bash
-.venv/bin/python app/test_netguard.py
+for t in netguard egress_proxy auth mode pool_recovery; do .venv/bin/python app/test_$t.py || break; done
 ```
+
+`test_egress_proxy` and `test_pool_recovery` drive a real Chromium.
 
 ## Configuration
 
 | env | default | meaning |
 |---|---|---|
 | `PORT` | 8099 | listen port (dual-stack) |
-| `MICROOS_TOKEN` | — | required for the gateway and read API; guards everything when set |
+| `MICROOS_TOKEN` | — | **required** — the service won't start without it |
+| `MICROOS_ALLOW_NO_TOKEN` | off | laptop-only escape hatch: run with no access control |
+| `MICROOS_MODE` | — | `worker`: lease gateway, reads and health only |
 | `MICROOS_MAX_CONTEXTS` | 4 (2 in compose) | concurrent Chromium contexts |
 | `MICROOS_NS_CACHE` | 50 | hot REPL namespaces held in RAM |
 | `MICROOS_EXEC_TIMEOUT` | 30 | seconds per REPL cell |
 | `MICROOS_CDP_LEASE_TTL` | 1800 | hard cap on one borrowed browser, seconds |
 | `MICROOS_CDP_PORT` | 9333 | Chromium's loopback debugging port |
 | `MICROOS_CHROMIUM_ARGS` | — | extra Chromium flags, shell-quoted |
-| `MICROOS_ALLOW_PRIVATE` | off | allow fetches to private addresses (local dev only) |
+| `MICROOS_ALLOW_PRIVATE` | off | allow fetches and browser traffic to private addresses (local dev only) |
+| `MICROOS_READ_MAX_BYTES` | 5242880 | most bytes one browserless read downloads |
 
 ## Not built yet
 

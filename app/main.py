@@ -31,6 +31,7 @@ from fastapi.staticfiles import StaticFiles
 sys.path.insert(0, str(Path(__file__).parent))
 
 import auth  # noqa: E402
+from mode import WorkerModeMiddleware, worker_mode  # noqa: E402
 import fast_tier  # noqa: E402
 import py_exec  # noqa: E402
 import semantic  # noqa: E402
@@ -73,10 +74,11 @@ def save_ns(sid: str) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    auth.require_configured()
+    if worker_mode():
+        print("[microos] MICROOS_MODE=worker: REPL, spawns and dashboard are disabled")
     await pool.start()
     gateway.start()
-    if not auth.token_enabled():
-        print("[microos] MICROOS_TOKEN unset: open access, CDP gateway disabled")
     yield
     await gateway.stop()
     for sid in list(_ns_cache):
@@ -85,6 +87,8 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="MicroOS", lifespan=lifespan)
+# Starlette runs the last-added middleware first: token check, then worker-mode filter.
+app.add_middleware(WorkerModeMiddleware)
 app.add_middleware(auth.TokenMiddleware)
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 app.include_router(gateway.router)
@@ -92,10 +96,15 @@ app.include_router(read_router)
 
 
 @app.get("/healthz")
-async def healthz() -> dict:
-    """Unauthenticated liveness probe. Reveals nothing but capacity."""
+async def healthz() -> JSONResponse:
+    """Unauthenticated liveness probe. Reveals nothing but capacity.
+
+    503 while Chromium is down or relaunching, so clients (e.g. a scheduler)
+    stop sending visitors to a dead browser instead of seeing free slots."""
     st = pool.stats()
-    return {"ok": True, "slots": st["max"], "used": st["live"]}
+    if not st["healthy"]:
+        return JSONResponse({"ok": False, "slots": 0, "used": st["live"], "error": "browser restarting"}, status_code=503)
+    return JSONResponse({"ok": True, "slots": st["max"], "used": st["live"]})
 
 
 def row_json(r) -> dict:

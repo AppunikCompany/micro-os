@@ -231,6 +231,14 @@ class CdpGateway:
                     data = json.loads(msg)
                     if data.get("method") == "Target.createBrowserContext" and "sessionId" not in data:
                         lease.pending[data["id"]] = "create"
+                        params = data.get("params") or {}
+                        if "proxyServer" in params or "proxyBypassList" in params:
+                            # A per-context proxy would route around the egress
+                            # proxy Chromium was launched with. Not allowed.
+                            params.pop("proxyServer", None)
+                            params.pop("proxyBypassList", None)
+                            data["params"] = params
+                            msg = json.dumps(data)
                     elif data.get("method") == "Target.disposeBrowserContext":
                         lease.contexts.discard(data.get("params", {}).get("browserContextId", ""))
                 except (ValueError, KeyError, AttributeError):
