@@ -20,6 +20,7 @@ Listens on 127.0.0.1 only. Disabled with MICROOS_ALLOW_PRIVATE=1 (local dev).
 from __future__ import annotations
 
 import asyncio
+import base64
 import ipaddress
 import os
 import socket
@@ -82,8 +83,28 @@ def _split_authority(authority: str, default_port: int) -> tuple[str, int]:
 
 
 @dataclass
+class Upstream:
+    """A datacenter proxy to forward through, after the public-address check."""
+
+    host: str
+    port: int
+    auth: tuple[str, str] | None = None
+
+    def proxy_auth_header(self) -> bytes:
+        if not self.auth:
+            return b""
+        raw = base64.b64encode(f"{self.auth[0]}:{self.auth[1]}".encode()).decode()
+        return f"Proxy-Authorization: Basic {raw}\r\n".encode()
+
+
+@dataclass
 class EgressProxy:
     policy: Policy = field(default_factory=Policy)
+    # When set, forward every allowed request through this datacenter proxy so
+    # the browser exits from its IP. The public-address check still runs first,
+    # so SSRF protection holds whether or not there is an upstream.
+    upstream: Upstream | None = None
+    on_upstream_error: object = None  # called (once) if the upstream is unreachable
     allowed: int = 0
     blocked: int = 0
     port: int = 0
@@ -130,8 +151,18 @@ class EgressProxy:
                     if ln and ln.split(b":", 1)[0].strip().lower() not in HOP_BY_HOP
                 ]
                 # One request per connection keeps forwarding a plain byte pipe.
+                # Direct: origin-form (/path) to the origin server. Through an
+                # upstream proxy: absolute-URI form, which is what proxies expect,
+                # plus proxy auth. The destination host was checked public either way.
+                if self.upstream is not None:
+                    host_port = host if port == 80 else f"{host}:{port}"
+                    request_target = f"http://{host_port}{path}"
+                    extra = [self.upstream.proxy_auth_header().rstrip(b"\r\n")] if self.upstream.auth else []
+                else:
+                    request_target = path
+                    extra = []
                 first = b"\r\n".join(
-                    [b" ".join([method, path.encode("latin-1"), version]), *headers, b"Connection: close", b"", b""]
+                    [b" ".join([method, request_target.encode("latin-1"), version]), *headers, *extra, b"Connection: close", b"", b""]
                 )
 
             try:
@@ -146,8 +177,22 @@ class EgressProxy:
                 return
 
             try:
-                up_reader, upstream_writer = await asyncio.wait_for(asyncio.open_connection(address, port), timeout=20)
-            except (OSError, asyncio.TimeoutError):
+                if self.upstream is not None:
+                    # We already verified `host` resolves public; go out through
+                    # the datacenter proxy, addressing it by the original host so
+                    # the proxy does its own (public) DNS. `first` for plain HTTP
+                    # was built in absolute-URI form, which proxies expect.
+                    up_reader, upstream_writer = await self._connect_upstream(method, host, port)
+                else:
+                    up_reader, upstream_writer = await asyncio.wait_for(
+                        asyncio.open_connection(address, port), timeout=20
+                    )
+            except (OSError, asyncio.TimeoutError) as e:
+                if self.upstream is not None and self.on_upstream_error is not None:
+                    try:
+                        self.on_upstream_error(e)
+                    except Exception:  # noqa: BLE001
+                        pass
                 writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 return
             self.allowed += 1
@@ -171,6 +216,34 @@ class EgressProxy:
                         w.close()
                     except Exception:  # noqa: BLE001
                         pass
+
+
+    async def _connect_upstream(self, method: bytes, host: str, port: int):
+        """Open a tunnel to `host:port` through the datacenter proxy.
+
+        For CONNECT (https) we send our own CONNECT to the upstream and wait for
+        its 200, then the caller pipes raw bytes (the browser's TLS) through.
+        For plain http the request was already rewritten to absolute-URI form,
+        which the upstream forwards directly; we just add proxy auth if needed by
+        prepending it -- but the request line is sent by the caller, so http
+        upstream auth is injected into `first` by the caller path below.
+        """
+        up = self.upstream
+        assert up is not None
+        up_reader, up_writer = await asyncio.wait_for(
+            asyncio.open_connection(up.host, up.port), timeout=20
+        )
+        if method == b"CONNECT":
+            req = b"CONNECT %b:%d HTTP/1.1\r\nHost: %b:%d\r\n%b\r\n" % (
+                host.encode("latin-1"), port, host.encode("latin-1"), port, up.proxy_auth_header(),
+            )
+            up_writer.write(req)
+            await up_writer.drain()
+            status = await asyncio.wait_for(up_reader.readuntil(b"\r\n\r\n"), timeout=20)
+            if b" 200 " not in status.split(b"\r\n", 1)[0]:
+                up_writer.close()
+                raise OSError(f"upstream refused CONNECT: {status[:60]!r}")
+        return up_reader, up_writer
 
 
 async def _pipe(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:

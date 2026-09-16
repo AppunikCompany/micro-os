@@ -174,6 +174,43 @@ reads download at most `MICROOS_READ_MAX_BYTES`.
 Set `MICROOS_ALLOW_PRIVATE=1` only for local use against dev servers (it turns
 both checks off).
 
+## Datacenter proxy rotation
+
+Give each borrowed browser a different outbound IP. Configure a pool:
+
+```bash
+MICROOS_PROXIES="http://user:pass@dc1.example:8000|us, dc2.example:8000|eu"
+```
+
+Each entry is `[scheme://][user:pass@]host:port[|label]`, comma- or
+newline-separated. MicroOS then assigns a proxy **per lease, sticky for the
+lease's whole life**, and rotates across leases:
+
+```ts
+POST /api/cdp/leases  { "label": "job" }                 // rotate (default) -> { "exit": "us" }
+POST /api/cdp/leases  { "label": "job", "proxy": "eu" }  // pin a region
+POST /api/cdp/leases  { "label": "job", "proxy": "none" }// MicroOS's own IP
+```
+
+The lease response's `exit` names the proxy; `GET /api/cdp/leases` shows each
+lease's exit and per-proxy stats.
+
+**Sticky per lease, not per request** — on purpose. A single page's
+subresources, redirects and XHRs must all exit from one IP, or logins and
+cookies break and the changing IP is itself a bot signal. Rotation happens
+*across* leases.
+
+Still safe: the proxy is chained *through* the egress guard, so the destination
+is SSRF-checked before any bytes leave, then forwarded through the datacenter
+proxy. A client can't choose or bypass its own proxy — MicroOS injects the
+assigned one and strips anything the client sends. A proxy that fails to connect
+is quarantined for `MICROOS_PROXY_COOLDOWN_S` (default 120 s); if all are cooling
+down the lease goes direct rather than stall.
+
+**Honest scope.** Rotation spreads load and gives you geo; it does **not** make
+you unblockable. Blocking also uses TLS/browser fingerprint, behaviour and
+CAPTCHAs — a real Chromium helps far more with those than any IP swap.
+
 ## Access control
 
 Every request needs the token: `Authorization: Bearer …`, `?token=…`, or the
@@ -245,6 +282,8 @@ for t in netguard egress_proxy auth mode pool_recovery; do .venv/bin/python app/
 | `MICROOS_CHROMIUM_ARGS` | — | extra Chromium flags, shell-quoted |
 | `MICROOS_ALLOW_PRIVATE` | off | allow fetches and browser traffic to private addresses (local dev only) |
 | `MICROOS_READ_MAX_BYTES` | 5242880 | most bytes one browserless read downloads |
+| `MICROOS_PROXIES` | — | datacenter proxies to rotate through, per lease |
+| `MICROOS_PROXY_COOLDOWN_S` | 120 | quarantine a failing proxy this many seconds |
 
 ## Not built yet
 

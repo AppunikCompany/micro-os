@@ -35,6 +35,8 @@ from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisco
 
 import auth
 from browser_pool import CDP_PORT, BrowserPool, PoolFull
+from egress_proxy import EgressProxy, Policy, Upstream, proxy_enabled
+from proxy_pool import Proxy, ProxyPool
 
 
 async def reject(ws: WebSocket, code: int) -> None:
@@ -62,11 +64,16 @@ class ExtLease:
     pending: dict[int, str] = field(default_factory=dict)
     client_ws: WebSocket | None = None
     released: bool = False
+    # Datacenter proxy this lease exits through, and the per-lease egress that
+    # chains to it. Both None means the lease goes out MicroOS's own IP.
+    proxy: Proxy | None = None
+    egress: EgressProxy | None = None
 
 
 class CdpGateway:
     def __init__(self, pool: BrowserPool) -> None:
         self.pool = pool
+        self.proxies = ProxyPool.from_env()
         self.leases: dict[str, ExtLease] = {}
         self.router = APIRouter()
         self._reaper: asyncio.Task | None = None
@@ -82,6 +89,24 @@ class CdpGateway:
         for lid in list(self.leases):
             await self.end(lid, "shutdown")
 
+    async def _start_lease_egress(self, lease: ExtLease) -> None:
+        assert lease.proxy is not None
+        proxy = lease.proxy
+
+        def on_error(_exc: object) -> None:
+            self.proxies.mark_failed(proxy)
+
+        # In MICROOS_ALLOW_PRIVATE dev mode the SSRF filter is off everywhere;
+        # keep the per-lease egress consistent so it still forwards.
+        policy = Policy(is_blocked_ip=lambda _ip: False) if not proxy_enabled() else Policy()
+        lease.egress = EgressProxy(
+            policy=policy,
+            upstream=Upstream(proxy.host, proxy.port, auth=proxy.auth),
+            on_upstream_error=on_error,
+        )
+        await lease.egress.start()
+        print(f"[proxy] lease {lease.id[:8]} -> {proxy.redacted()}")
+
     async def _upstream_url(self) -> str:
         async with httpx.AsyncClient(timeout=5) as c:
             r = await c.get(f"http://127.0.0.1:{CDP_PORT}/json/version")
@@ -93,6 +118,9 @@ class CdpGateway:
         if not lease or lease.released:
             return
         lease.released = True
+
+        if lease.egress is not None:
+            await lease.egress.stop()
 
         if lease.client_ws is not None:
             try:
@@ -122,6 +150,37 @@ class CdpGateway:
 
         await self.pool.release_external(lease_id)
         print(f"[cdp] lease {lease_id} ({lease.label}) ended: {reason}")
+
+    def _rewrite_client_message(self, lease: "ExtLease", msg: str) -> str:
+        """Rewrite a client->Chromium CDP message before forwarding.
+
+        - Track browser contexts a lease creates/disposes (for cleanup).
+        - Proxy policy: a client can't choose its own proxy. Strip anything it
+          sent; if the lease has an assigned datacenter proxy, point the new
+          context at that lease's egress (which SSRF-checks and forwards through
+          the proxy). Without one, the context uses Chromium's launch-level
+          egress, so a client still can't route around us.
+        """
+        try:
+            data = json.loads(msg)
+        except (ValueError, TypeError):
+            return msg
+        method = data.get("method")
+        if method == "Target.createBrowserContext" and "sessionId" not in data:
+            if "id" in data:
+                lease.pending[data["id"]] = "create"
+            params = data.get("params") or {}
+            client_set = "proxyServer" in params or "proxyBypassList" in params
+            params.pop("proxyServer", None)
+            params.pop("proxyBypassList", None)
+            if lease.egress is not None:
+                params["proxyServer"] = lease.egress.server_url
+            if lease.egress is not None or client_set:
+                data["params"] = params
+                return json.dumps(data)
+        elif method == "Target.disposeBrowserContext":
+            lease.contexts.discard((data.get("params") or {}).get("browserContextId", ""))
+        return msg
 
     async def _reap(self) -> None:
         while True:
@@ -155,12 +214,27 @@ class CdpGateway:
                 await self.pool.acquire_external(lease.id, wait_s)
             except PoolFull as e:
                 raise HTTPException(429, str(e)) from e
+
+            # Assign an outbound proxy for this lease. `proxy`: "none" opts out,
+            # a label pins a region, absent rotates across the pool.
+            want = body.get("proxy")
+            if self.proxies.enabled and want != "none":
+                lease.proxy = self.proxies.assign(prefer_label=want if isinstance(want, str) else None)
+            if lease.proxy is not None:
+                try:
+                    await self._start_lease_egress(lease)
+                except Exception as e:  # noqa: BLE001 - fall back to direct, don't fail the lease
+                    print(f"[proxy] lease egress failed ({e}); lease goes direct")
+                    lease.proxy = None
+                    lease.egress = None
+
             self.leases[lease.id] = lease
             return {
                 "lease_id": lease.id,
                 "ws_path": f"/cdp/{lease.id}",
                 "watch_path": f"/l/{lease.id}",
                 "ttl_s": LEASE_TTL,
+                "exit": lease.proxy.label if lease.proxy else "direct",
             }
 
         @r.delete("/api/cdp/leases/{lease_id}")
@@ -180,9 +254,11 @@ class CdpGateway:
                         "age_s": round(now - l.created),
                         "connected": l.connected,
                         "contexts": len(l.contexts),
+                        "exit": l.proxy.label if l.proxy else "direct",
                     }
                     for l in self.leases.values()
                 ],
+                "proxies": self.proxies.stats(),
             }
 
         @r.websocket("/cdp/{lease_id}")
@@ -227,22 +303,7 @@ class CdpGateway:
         async def client_to_up() -> None:
             while True:
                 msg = await client.receive_text()
-                try:
-                    data = json.loads(msg)
-                    if data.get("method") == "Target.createBrowserContext" and "sessionId" not in data:
-                        lease.pending[data["id"]] = "create"
-                        params = data.get("params") or {}
-                        if "proxyServer" in params or "proxyBypassList" in params:
-                            # A per-context proxy would route around the egress
-                            # proxy Chromium was launched with. Not allowed.
-                            params.pop("proxyServer", None)
-                            params.pop("proxyBypassList", None)
-                            data["params"] = params
-                            msg = json.dumps(data)
-                    elif data.get("method") == "Target.disposeBrowserContext":
-                        lease.contexts.discard(data.get("params", {}).get("browserContextId", ""))
-                except (ValueError, KeyError, AttributeError):
-                    pass
+                msg = self._rewrite_client_message(lease, msg)
                 await up.send(msg)
 
         async def up_to_client() -> None:
