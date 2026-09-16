@@ -1,7 +1,7 @@
 """Keep MicroOS's server-side fetches on the public internet.
 
-On Railway, MicroOS sits inside the private network next to Lemora's database
-and every other service. A URL a customer supplies -- or anything it redirects
+On Railway (or any cloud private network), MicroOS sits next to databases and
+every other service. A URL a customer supplies -- or anything it redirects
 to -- must not be able to reach those. Every hop is checked: RFC1918, loopback,
 link-local (cloud metadata at 169.254.169.254), CGNAT, IPv6 unique-local
 (Railway's own fd12::/16) and `*.internal` names are refused.

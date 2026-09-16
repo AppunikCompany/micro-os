@@ -1,6 +1,6 @@
 """POST /api/read -- a browserless page read, for "reader" visitors.
 
-Reader visitors in Lemora AI Visitors follow links and read pages without a
+Lightweight agents that only need page content can read pages without a
 browser: ~20-50 MB instead of ~450 MB per visitor. This endpoint is the fast
 tier behind them. It never pretends: pages that only render with JavaScript
 come back as verdict NEEDS_BROWSER with no content, and the reader stops.

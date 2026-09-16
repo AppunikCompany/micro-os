@@ -1,9 +1,9 @@
 """Fast tier: HTTP + parse, no browser.
 
-The probe measured 57% of the corpus usable this way. Those page actions must
-never touch the 4 scarce Chromium workers -- that is what makes 200 spawns fit
-in 2 GB. Classification logic is deliberately the same as probe/probe.py so the
-runtime router and the measurement agree.
+On a 112-URL sample ~57% of pages were usable this way. Those page actions must
+never touch the scarce Chromium workers -- that is what lets many spawns fit on
+a small machine. Pages that need JavaScript are classified NEEDS_BROWSER and
+routed to the browser pool instead.
 """
 
 from __future__ import annotations
@@ -18,8 +18,8 @@ from netguard import BlockedTarget, assert_public_url, guard_enabled
 
 MAX_REDIRECTS = 5
 
-# A complete, honest header set. The probe found 6/112 URLs that refuse a
-# minimal client but serve this one -- free compatibility, no deception.
+# A complete, honest header set. On the 112-URL sample, 6 sites refused a
+# minimal client but served this one -- free compatibility, no deception.
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "

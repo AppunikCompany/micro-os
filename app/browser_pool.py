@@ -3,7 +3,7 @@
 Chromium is the scarce resource, so every consumer shares one capacity:
 
   internal leases  MicroOS's own spawns (REPL, pixel view). Evictable LRU.
-  external leases  outside apps (e.g. Lemora ai-visitors) driving Chromium
+  external leases  outside apps driving Chromium
                    over the CDP gateway. Never evicted: someone is mid-run.
 
 A spawn's identity lives on disk as Playwright storage_state, so internal

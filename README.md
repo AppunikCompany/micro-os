@@ -1,40 +1,43 @@
 # MicroOS
 
-200 agent-controlled browser boxes on a small Linux server. Real Chromium where
-a site demands it, a cheap HTTP+parse tier where it doesn't — which, measured,
-is 57% of the time.
+Many agent-controlled browser boxes on a small Linux server. Real Chromium
+where a site demands it, a cheap HTTP+parse tier where it doesn't.
 
 Each spawn is a persistent box with its own cookies, its own Python namespace,
-a live screen you can click, and an agent-readable view of the page.
+a live screen you can click, and an agent-readable view of the page. Other
+programs can also borrow a browser from the pool as a normal Playwright
+`Browser`.
 
 ## Run it
 
 ```bash
-docker compose up --build
+MICROOS_TOKEN=$(openssl rand -hex 24) docker compose up --build
 ```
 
-Then open `http://127.0.0.1:8099`. For access from your other devices, reach
-that port over Tailscale or an SSH tunnel — do **not** publish it. The Python
-pane is arbitrary code execution on top of your logged-in browser sessions.
+Then open `http://127.0.0.1:8099/?token=<token>` (a cookie keeps you signed in
+after that). For access from your other devices, reach that port over
+Tailscale or an SSH tunnel — do **not** publish it. The Python pane is
+arbitrary code execution on top of your logged-in browser sessions.
 
 Local, without Docker:
 
 ```bash
-.venv/bin/python -m uvicorn main:app --app-dir app --port 8099
+PORT=8099 .venv/bin/python app/serve.py
 ```
 
 ## How it works
 
 ```
-200 spawn records (SQLite, ~free at rest)
+spawn records (SQLite, ~free at rest)
    |
-   +-- fast tier      httpx + parse       57% of actions, ~0.8 s, no lease
-   +-- browser pool   2-4 Chromium        the hard 43%, leased LRU
+   +-- fast tier      httpx + parse       pages that don't need JavaScript, no browser
+   +-- browser pool   N Chromium contexts the rest, leased LRU
    +-- REPL           namespace only      rehydrated per execution
 ```
 
-A spawn is a **record, not a process**. Nothing runs until it leases a worker.
-That is the entire reason 200 boxes fit on a 2 GB machine.
+A spawn is a **record, not a process**. Nothing runs until it leases a worker,
+which is why hundreds of spawns fit on a small machine. On a 112-URL sample,
+~57% of pages were usable through the fast tier without a browser at all.
 
 **Logins persist.** Log into a site by hand once in the pixel view; the cookies
 are saved as Playwright `storage_state` and restored on every future lease —
@@ -45,7 +48,7 @@ across eviction, restart, and redeploy.
 **Pixels** — a live CDP screencast on a canvas. Click and type directly on it;
 input is injected into the real page. This is how you log in by hand.
 
-**Semantic** — what the agent reads, from Chromium's live DOM:
+**Semantic** — what an agent reads, from Chromium's live DOM:
 
 ```
 url: https://app.notion.com/login
@@ -77,7 +80,7 @@ Bound fresh on every execution:
 ```python
 await goto("news.ycombinator.com")      # fast tier, no browser touched
 rows = [float(x) for x in totals]        # variables persist between runs
-shared["fx_rate"] = 83.2                 # visible to all 200 spawns
+shared["fx_rate"] = 83.2                 # visible to every spawn
 await offload(heavy_calc, 2_000_000)     # doesn't block the service
 ```
 
@@ -91,9 +94,9 @@ or hand heavy work to `offload()`.
 
 ## Lending browsers to other apps (CDP gateway)
 
-MicroOS can hand a pool slot to another program as a real Playwright
-`Browser`. Lemora's AI Visitors uses this to run many persona tests at once,
-but nothing in it is Lemora-specific.
+MicroOS can hand a pool slot to another program as a real Playwright `Browser`
+— useful for running many browser jobs from an app without launching Chromium
+in that app.
 
 ```ts
 const H = { Authorization: `Bearer ${MICROOS_TOKEN}` };
@@ -127,7 +130,7 @@ What's been verified, not assumed:
 
 Borrowed slots share `MICROOS_MAX_CONTEXTS` with MicroOS's own spawns and are
 never evicted; idle spawns are evicted first to make room, since they can be
-restored from disk and a test run cannot.
+restored from disk and a borrowed browser cannot.
 
 **Security.** The gateway refuses to run without `MICROOS_TOKEN`, and Chromium's
 own debugging port listens on loopback only. The token is a trust boundary
@@ -135,61 +138,52 @@ between MicroOS and your apps, *not* between two apps sharing one MicroOS: a
 CDP connection can see other targets in the browser. Only lend slots to
 software you trust.
 
-## Deploying on Railway (optional)
+## Browserless reads
 
-**Lemora does not need this.** AI Visitors can run browsers inside its own
-service with `AI_VISITORS_BROWSER_PROVIDER=pool` -- no second service, no
-image, no token. Deploy MicroOS separately only to keep browsers off the
-dashboard's memory, or to add browser capacity without resizing Lemora.
+`POST /api/read` (token-gated) fetches and reads a page without a browser —
+title, readable text and links — for lightweight agents that only need content.
+Pages that only render with JavaScript come back as `NEEDS_BROWSER` with no
+content, rather than a guess.
 
-### Steps
+## Network safety
+
+Every server-side fetch and **every redirect hop** is refused if it points at
+private, loopback, link-local (cloud metadata), CGNAT or `*.internal`
+addresses. This matters when MicroOS runs inside a private network next to
+databases and other services. Set `MICROOS_ALLOW_PRIVATE=1` only for local use
+against dev servers.
+
+## Access control
+
+Set `MICROOS_TOKEN` and every request needs it: `Authorization: Bearer …`,
+`?token=…`, or the cookie a browser receives on its first `?token=` visit.
+Loopback binding protects a laptop; it does not protect a Docker or cloud
+private network, where neighbouring services can reach the REPL. `/healthz`
+stays open and reveals only slot counts.
+
+## Deploying on Railway
 
 1. Create a Railway service from this repo. `railway.json` builds the
    Dockerfile and health-checks `/healthz`.
-2. **Don't generate a public domain.** Lemora reaches it over the private
-   network at `http://<service>.railway.internal:<PORT>`.
+2. **Don't generate a public domain.** Reach it over the private network at
+   `http://<service>.railway.internal:<PORT>`.
 3. Resources: **4 GB**.
 4. Variables:
 
 | variable | value |
 |---|---|
-| `MICROOS_TOKEN` | long random secret, same value set on Lemora |
-| `MICROOS_MAX_CONTEXTS` | `10` for 4 GB (see below) |
+| `MICROOS_TOKEN` | long random secret, shared with the apps that call MicroOS |
+| `MICROOS_MAX_CONTEXTS` | `10` for 4 GB (see sizing) |
 | `MICROOS_CDP_LEASE_TTL` | `1800` |
 
 `app/serve.py` listens on one dual-stack socket: Railway's private network is
 IPv6-only, and plain `uvicorn --host ::` would refuse IPv4.
 
 **Sizing, measured in this container on Linux:** ~200 MB idle, ~260 MB per
-visitor on heavy news pages (with Lemora's ad/tracker blocking). For 4 GB:
+busy browser on heavy news pages with ads and trackers blocked. For 4 GB:
 (4096 − 200 idle − ~1 GB headroom for heavier pages) ÷ 260 ≈ 10–11 slots, so
 `10`. Turning off Chromium's site isolation (`MICROOS_CHROMIUM_ARGS`) saved
-only ~3% here, so it isn't recommended.
-
-On Lemora's service, set:
-
-| variable | value |
-|---|---|
-| `AI_VISITORS_BROWSER_PROVIDER` | `microos` |
-| `MICROOS_URLS` | `http://microos.railway.internal:<PORT>` (comma-separate more workers) |
-| `MICROOS_TOKEN` | same secret |
-| `AI_VISITORS_USER_MAX_SLOTS` | `3` |
-
-A second worker is a new service plus one more URL in `MICROOS_URLS`; no code
-change.
-
-`POST /api/read` (token-gated) serves browserless "reader" visitors. Every
-server-side fetch and redirect hop is refused if it points at private,
-loopback, link-local, CGNAT or `*.internal` addresses. Set
-`MICROOS_ALLOW_PRIVATE=1` only for local dev servers.
-
-## Access control
-
-Set `MICROOS_TOKEN` and every request needs it: `Authorization: Bearer …`,
-`?token=…`, or the cookie a browser receives on its first `?token=` visit.
-Loopback binding protects a laptop; it does not protect a Docker or Railway
-private network, where neighbouring services can reach the REPL. `/healthz`
-stays open and reveals only slot counts.
+only ~3% there, so it isn't recommended.
 
 ## Measure your own box
 
@@ -202,32 +196,30 @@ python bench.py --contexts 4 --heavy  # heavy pages
 ```
 
 It prints per-context RAM and how many contexts fit in 2/4/8 GB. Set
-`MICROOS_MAX_CONTEXTS` in `docker-compose.yml` from what it tells you, not from
-what anyone estimated.
+`MICROOS_MAX_CONTEXTS` from what it tells you, not from what anyone estimated.
 
-## Web-compatibility probe
-
-The measurement that produced the 57% and decided the architecture. See
-[ARCHITECTURE.md](ARCHITECTURE.md).
+## Tests
 
 ```bash
-.venv/bin/python probe/probe.py && .venv/bin/python probe/report.py
+.venv/bin/python app/test_netguard.py
 ```
 
 ## Configuration
 
 | env | default | meaning |
 |---|---|---|
+| `PORT` | 8099 | listen port (dual-stack) |
+| `MICROOS_TOKEN` | — | required for the gateway and read API; guards everything when set |
 | `MICROOS_MAX_CONTEXTS` | 4 (2 in compose) | concurrent Chromium contexts |
 | `MICROOS_NS_CACHE` | 50 | hot REPL namespaces held in RAM |
 | `MICROOS_EXEC_TIMEOUT` | 30 | seconds per REPL cell |
-| `MICROOS_TOKEN` | — | required for the gateway; guards everything when set |
 | `MICROOS_CDP_LEASE_TTL` | 1800 | hard cap on one borrowed browser, seconds |
 | `MICROOS_CDP_PORT` | 9333 | Chromium's loopback debugging port |
 | `MICROOS_CHROMIUM_ARGS` | — | extra Chromium flags, shell-quoted |
+| `MICROOS_ALLOW_PRIVATE` | off | allow fetches to private addresses (local dev only) |
 
 ## Not built yet
 
-The agent loop (Pass 2) — Claude with browse/click/type/read tools driving a
-spawn autonomously while you watch the grid. Everything it needs is in place:
+An agent loop — an LLM with browse/click/type/read tools driving a spawn
+autonomously while you watch the grid. Everything it needs is in place:
 `semantic.render()` is the observation, `handle_input()` is the action space.

@@ -1,6 +1,6 @@
 """Agent-readable page projection.
 
-This is the MicroOS interface from ARCHITECTURE.md, rendered from a real
+The MicroOS agent-readable interface, rendered from a real
 Chromium DOM instead of a hand-rolled one. The agent reads this, not
 screenshots: it is precise, and it costs ~1% of the tokens a screenshot does.
 

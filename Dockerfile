@@ -19,7 +19,6 @@ RUN pip install -r requirements.txt \
  && rm -rf /var/lib/apt/lists/* /root/.cache
 
 COPY app/ ./app/
-COPY probe/ ./probe/
 COPY bench.py ./
 
 RUN useradd -m -u 1000 microos && mkdir -p /srv/data && chown -R microos /srv
