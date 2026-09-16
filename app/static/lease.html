@@ -1,0 +1,44 @@
+<title>MicroOS — watching</title>
+<link rel="stylesheet" href="/static/base.css">
+<style>
+  body { height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+  #stage { flex: 1; background: #010409; display: flex; align-items: center; justify-content: center; }
+  canvas { max-width: 100%; max-height: 100%; }
+  #status { padding: 5px 10px; border-top: 1px solid #21262d; background: #161b22;
+            color: #7d8590; font-size: 11px; display: flex; gap: 12px; }
+</style>
+<header>
+  <h1><a href="/">MicroOS</a> / <span id="label">lease</span></h1>
+  <span class="pill live">external</span>
+  <span class="stat">read-only: input would interfere with the run</span>
+</header>
+<div id="stage"><canvas id="cv" width="1280" height="800"></canvas></div>
+<div id="status"><span id="conn">connecting…</span><span id="turl"></span></div>
+<script>
+const ID = location.pathname.split('/').pop();
+const ctx = cv.getContext('2d');
+let failures = 0;
+function connect() {
+  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/cdp/${ID}/screen`);
+  ws.onmessage = e => {
+    failures = 0;
+    const m = JSON.parse(e.data);
+    if (m.type === 'frame') {
+      const img = new Image();
+      img.onload = () => ctx.drawImage(img, 0, 0, cv.width, cv.height);
+      img.src = 'data:image/jpeg;base64,' + m.data;
+      conn.textContent = 'live';
+    } else if (m.type === 'hello') { label.textContent = m.label; }
+    else if (m.type === 'target') { turl.textContent = m.url; }
+    else if (m.type === 'waiting') { conn.textContent = 'waiting for the client to open a page…'; }
+    else if (m.type === 'ended') { conn.textContent = 'lease ended'; }
+  };
+  ws.onclose = e => {
+    if (e.code === 4404) { conn.textContent = 'run finished — this browser was handed back'; return; }
+    if (e.code === 4401) { conn.textContent = 'not signed in: open MicroOS with ?token=…'; return; }
+    if (++failures > 5) { conn.textContent = 'disconnected — reload to retry'; return; }
+    conn.textContent = 'reconnecting…'; setTimeout(connect, 2500);
+  };
+}
+connect();
+</script>

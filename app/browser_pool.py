@@ -1,0 +1,213 @@
+"""Chromium context pool.
+
+Chromium is the scarce resource, so every consumer shares one capacity:
+
+  internal leases  MicroOS's own spawns (REPL, pixel view). Evictable LRU.
+  external leases  outside apps (e.g. Lemora ai-visitors) driving Chromium
+                   over the CDP gateway. Never evicted: someone is mid-run.
+
+A spawn's identity lives on disk as Playwright storage_state, so internal
+logins survive eviction, restart, and redeploy.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shlex
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from playwright.async_api import Browser, BrowserContext, Page, async_playwright
+
+from registry import PROFILES, Registry
+
+VIEWPORT = {"width": 1280, "height": 800}
+UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+CDP_PORT = int(os.getenv("MICROOS_CDP_PORT", "9333"))
+
+
+@dataclass
+class Lease:
+    spawn_id: str
+    context: BrowserContext
+    page: Page
+    leased_at: float = field(default_factory=time.time)
+    last_used: float = field(default_factory=time.time)
+    pinned: int = 0  # >0 while someone is watching or an agent is mid-step
+
+    def touch(self) -> None:
+        self.last_used = time.time()
+
+
+class PoolFull(RuntimeError):
+    pass
+
+
+class BrowserPool:
+    def __init__(self, reg: Registry, max_contexts: int = 4) -> None:
+        self.reg = reg
+        self.max = max_contexts
+        self._pw = None
+        self._browser: Browser | None = None
+        self._leases: dict[str, Lease] = {}
+        self._external: set[str] = set()
+        self._lock = asyncio.Lock()
+        self._freed = asyncio.Condition(self._lock)
+
+    async def start(self) -> None:
+        self._pw = await async_playwright().start()
+        extra = shlex.split(os.getenv("MICROOS_CHROMIUM_ARGS", ""))
+        self._browser = await self._pw.chromium.launch(
+            args=[
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-background-timer-throttling",
+                # Headless paints a narrow surface into wide recordings without these.
+                f"--window-size={VIEWPORT['width']},{VIEWPORT['height']}",
+                "--force-device-scale-factor=1",
+                # Loopback only. Outside apps reach it through the token-checked
+                # gateway in cdp_gateway.py, never directly.
+                f"--remote-debugging-port={CDP_PORT}",
+                "--remote-debugging-address=127.0.0.1",
+                *extra,
+            ]
+        )
+
+    async def stop(self) -> None:
+        for sid in list(self._leases):
+            await self.release(sid)
+        if self._browser:
+            await self._browser.close()
+        if self._pw:
+            await self._pw.stop()
+
+    def _used(self) -> int:
+        return len(self._leases) + len(self._external)
+
+    # ---- internal leasing -----------------------------------------------
+    async def lease(self, spawn_id: str) -> Lease:
+        async with self._lock:
+            if spawn_id in self._leases:
+                lease = self._leases[spawn_id]
+                lease.touch()
+                return lease
+
+            while self._used() >= self.max:
+                if not await self._evict_one():
+                    raise PoolFull(
+                        f"all {self.max} browser slots are busy; try again shortly"
+                    )
+
+            ctx = await self._browser.new_context(
+                viewport=VIEWPORT,
+                user_agent=UA,
+                storage_state=self._storage_for(spawn_id),
+            )
+            page = await ctx.new_page()
+            lease = Lease(spawn_id, ctx, page)
+            self._leases[spawn_id] = lease
+            self.reg.update(spawn_id, status="leased")
+            self.reg.log(spawn_id, "lease", "browser context acquired")
+            return lease
+
+    async def release(self, spawn_id: str) -> None:
+        async with self._lock:
+            await self._release_locked(spawn_id)
+            self._freed.notify_all()
+
+    async def _release_locked(self, spawn_id: str) -> None:
+        lease = self._leases.pop(spawn_id, None)
+        if not lease:
+            return
+        try:
+            state = await lease.context.storage_state()
+            self._save_storage(spawn_id, state)
+            self.reg.update(
+                spawn_id, status="idle", url=lease.page.url, storage=json.dumps(state)
+            )
+        except Exception as e:  # noqa: BLE001 - a dead context must not wedge the pool
+            self.reg.log(spawn_id, "error", f"release failed: {e}")
+        finally:
+            try:
+                await lease.context.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self.reg.log(spawn_id, "release", "browser context released")
+
+    async def _evict_one(self) -> bool:
+        """Drop the least-recently-used unpinned internal lease. Caller holds the lock."""
+        candidates = [l for l in self._leases.values() if l.pinned <= 0]
+        if not candidates:
+            return False
+        victim = min(candidates, key=lambda l: l.last_used)
+        await self._release_locked(victim.spawn_id)
+        return True
+
+    def pin(self, spawn_id: str, delta: int = 1) -> None:
+        if lease := self._leases.get(spawn_id):
+            lease.pinned = max(0, lease.pinned + delta)
+            lease.touch()
+
+    def active(self) -> list[str]:
+        return list(self._leases)
+
+    # ---- external slots (CDP gateway) -----------------------------------
+    async def acquire_external(self, lease_id: str, wait_s: float) -> None:
+        """Reserve a slot for an outside app, waiting for one to free up.
+
+        Evicts idle internal spawns first: a browsing REPL can be restored
+        from disk, a visitor mid-run cannot.
+        """
+        deadline = time.monotonic() + max(0.0, wait_s)
+        async with self._lock:
+            while self._used() >= self.max:
+                if await self._evict_one():
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise PoolFull(
+                        f"all {self.max} browser slots are busy "
+                        f"({len(self._external)} external, {len(self._leases)} internal)"
+                    )
+                try:
+                    await asyncio.wait_for(self._freed.wait(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    pass
+            self._external.add(lease_id)
+
+    async def release_external(self, lease_id: str) -> None:
+        async with self._lock:
+            self._external.discard(lease_id)
+            self._freed.notify_all()
+
+    def stats(self) -> dict:
+        return {
+            "max": self.max,
+            "live": self._used(),
+            "internal": len(self._leases),
+            "external": len(self._external),
+            "pinned": sum(1 for l in self._leases.values() if l.pinned > 0),
+            "spawns": [
+                {"id": l.spawn_id, "pinned": l.pinned, "idle_s": round(time.time() - l.last_used, 1)}
+                for l in self._leases.values()
+            ],
+        }
+
+    # ---- identity on disk -----------------------------------------------
+    def _storage_path(self, spawn_id: str) -> Path:
+        d = PROFILES / spawn_id
+        d.mkdir(parents=True, exist_ok=True)
+        return d / "storage_state.json"
+
+    def _storage_for(self, spawn_id: str) -> str | None:
+        p = self._storage_path(spawn_id)
+        return str(p) if p.exists() else None
+
+    def _save_storage(self, spawn_id: str, state: dict) -> None:
+        self._storage_path(spawn_id).write_text(json.dumps(state))

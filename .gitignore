@@ -1,0 +1,11 @@
+.venv/
+data/
+out/
+__pycache__/
+*.pyc
+.env
+
+# Never commit local shell history or OS junk
+.zsh_history
+.bash_history
+.DS_Store

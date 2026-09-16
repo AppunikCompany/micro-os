@@ -1,0 +1,179 @@
+<title>MicroOS — spawn</title>
+<link rel="stylesheet" href="/static/base.css">
+<style>
+  body { height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+  #main { flex: 1; display: flex; min-height: 0; }
+  #left { flex: 1; display: flex; flex-direction: column; min-width: 0; border-right: 1px solid #21262d; }
+  #right { width: 460px; display: flex; flex-direction: column; min-width: 0; }
+  #bar { display: flex; gap: 6px; padding: 8px; border-bottom: 1px solid #21262d; background: #161b22; }
+  #url { flex: 1; }
+  #stage { flex: 1; background: #010409; display: flex; align-items: center;
+           justify-content: center; overflow: hidden; position: relative; }
+  canvas { max-width: 100%; max-height: 100%; cursor: crosshair; }
+  #sem { display: none; padding: 12px; overflow: auto; white-space: pre-wrap;
+         font-size: 12px; color: #c9d1d9; height: 100%; width: 100%; }
+  .tabs { display: flex; gap: 4px; padding: 6px 8px; border-bottom: 1px solid #21262d;
+          background: #161b22; align-items: center; }
+  .tab { padding: 3px 10px; border-radius: 5px; cursor: pointer; color: #7d8590; font-size: 12px; }
+  .tab.on { background: #21262d; color: #e6edf3; }
+  #out { flex: 1; overflow: auto; padding: 10px; font-size: 12px; }
+  .cell { border-bottom: 1px solid #1c2128; padding-bottom: 8px; margin-bottom: 8px; }
+  .cell .src { color: #7d8590; white-space: pre-wrap; }
+  .cell .src::before { content: '>>> '; color: #3fb950; }
+  .cell .so { white-space: pre-wrap; color: #c9d1d9; }
+  .cell .res { white-space: pre-wrap; color: #a5d6ff; }
+  .cell .err { white-space: pre-wrap; color: #f85149; font-size: 11px; }
+  #ed { border-top: 1px solid #21262d; padding: 8px; background: #161b22; }
+  #code { width: 100%; height: 92px; resize: vertical; white-space: pre; }
+  #hint { color: #7d8590; font-size: 11px; padding: 4px 0 0; }
+  #status { padding: 5px 10px; border-top: 1px solid #21262d; background: #161b22;
+            color: #7d8590; font-size: 11px; display: flex; gap: 12px; }
+</style>
+
+<header>
+  <h1><a href="/">MicroOS</a> / <span id="nm">…</span></h1>
+  <span class="pill" id="tier">–</span>
+  <div class="spacer"></div>
+  <button onclick="send({type:'back'})">←</button>
+  <button onclick="send({type:'reload'})">⟳</button>
+  <button onclick="release()">release browser</button>
+</header>
+
+<div id="main">
+  <div id="left">
+    <div id="bar">
+      <input id="url" placeholder="example.com — fast tier first, browser only if needed">
+      <button class="primary" onclick="go(false)">go</button>
+      <button onclick="go(true)" title="Skip the fast tier and force Chromium">force browser</button>
+    </div>
+    <div class="tabs">
+      <div class="tab on" id="tPix" onclick="view('pix')">pixels</div>
+      <div class="tab" id="tSem" onclick="view('sem')">semantic (what the agent reads)</div>
+    </div>
+    <div id="stage">
+      <canvas id="cv" width="1280" height="800"></canvas>
+      <pre id="sem"></pre>
+    </div>
+  </div>
+
+  <div id="right">
+    <div class="tabs"><div class="tab on">python</div></div>
+    <div id="out"></div>
+    <div id="ed">
+      <textarea id="code" spellcheck="false"
+        placeholder="await goto('news.ycombinator.com')&#10;print(await read())&#10;shared['note'] = 42"></textarea>
+      <div class="row" style="display:flex;gap:6px;align-items:center">
+        <button class="primary" onclick="run()">run ⌘↵</button>
+        <div id="hint">page · goto() · read() · browser() · shared · offload() · fetch_fast()</div>
+      </div>
+    </div>
+  </div>
+</div>
+<div id="status">
+  <span id="conn">disconnected</span><span id="furl"></span>
+</div>
+
+<script>
+const SID = location.pathname.split('/').pop();
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+let ws, mode = 'pix';
+
+function view(m) {
+  mode = m;
+  tPix.classList.toggle('on', m === 'pix');
+  tSem.classList.toggle('on', m === 'sem');
+  cv.style.display = m === 'pix' ? '' : 'none';
+  sem.style.display = m === 'sem' ? 'block' : 'none';
+  if (m === 'sem') loadSemantic();
+}
+async function loadSemantic() {
+  sem.textContent = 'reading…';
+  const r = await fetch(`/api/spawns/${SID}/semantic`);
+  const j = await r.json();
+  sem.textContent = r.ok ? j.text : (j.detail || 'unavailable');
+  if (r.ok) setTier(j.tier);
+}
+const setTier = t => { tier.textContent = t; tier.className = 'pill ' + (t === 'fast' ? 'fast' : 'live'); };
+
+function connect() {
+  ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/${SID}/screen`);
+  ws.onopen = () => { conn.textContent = 'live'; setTier('browser'); };
+  ws.onclose = () => { conn.textContent = 'disconnected'; setTimeout(connect, 2500); };
+  ws.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if (m.type === 'frame') {
+      const img = new Image();
+      img.onload = () => { ctx.drawImage(img, 0, 0, cv.width, cv.height); };
+      img.src = 'data:image/jpeg;base64,' + m.data;
+    } else if (m.type === 'hello') {
+      furl.textContent = m.url; url.value = m.url;
+    } else if (m.type === 'error') {
+      conn.textContent = m.message;
+    }
+  };
+}
+const send = m => ws?.readyState === 1 && ws.send(JSON.stringify(m));
+
+// Canvas is displayed scaled; map the click back to page coordinates.
+function at(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: Math.round((e.clientX - r.left) * cv.width / r.width),
+           y: Math.round((e.clientY - r.top) * cv.height / r.height) };
+}
+cv.onclick = e => { const p = at(e); send({ type: 'click', ...p }); cv.focus(); };
+cv.onwheel = e => { e.preventDefault(); const p = at(e); send({ type: 'scroll', ...p, dy: e.deltaY }); };
+cv.tabIndex = 0;
+cv.onkeydown = e => {
+  const special = ['Enter','Tab','Backspace','Delete','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Escape','Home','End'];
+  if (special.includes(e.key)) { e.preventDefault(); send({ type: 'key', key: e.key }); }
+  else if (e.key.length === 1 && !e.metaKey && !e.ctrlKey) { e.preventDefault(); send({ type: 'text', text: e.key }); }
+};
+
+async function go(forceBrowser) {
+  const u = url.value.trim(); if (!u) return;
+  tier.textContent = '…';
+  const r = await fetch(`/api/spawns/${SID}/goto`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ url: u, browser: forceBrowser }) });
+  const j = await r.json();
+  if (!r.ok) { sem.textContent = j.detail; view('sem'); return; }
+  setTier(j.tier); furl.textContent = j.snapshot.url;
+  // The fast tier holds no browser, so there is nothing to stream: show the
+  // thing that actually exists.
+  if (j.tier === 'fast') { sem.textContent = j.text; view('sem'); }
+}
+
+async function run() {
+  const code = document.getElementById('code').value;
+  if (!code.trim()) return;
+  const cell = document.createElement('div');
+  cell.className = 'cell';
+  cell.innerHTML = `<div class="src"></div><div class="so">running…</div>`;
+  cell.querySelector('.src').textContent = code;
+  out.append(cell); out.scrollTop = out.scrollHeight;
+
+  const r = await fetch(`/api/spawns/${SID}/exec`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ code }) });
+  const j = await r.json();
+  cell.innerHTML = `<div class="src"></div>` +
+    (j.stdout ? `<div class="so"></div>` : '') +
+    (j.result ? `<div class="res"></div>` : '') +
+    (j.error ? `<div class="err"></div>` : '');
+  cell.querySelector('.src').textContent = code;
+  if (j.stdout) cell.querySelector('.so').textContent = j.stdout;
+  if (j.result) cell.querySelector('.res').textContent = j.result;
+  if (j.error) cell.querySelector('.err').textContent = j.error;
+  out.scrollTop = out.scrollHeight;
+}
+document.getElementById('code').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); run(); }
+});
+const release = async () => { await fetch(`/api/spawns/${SID}/release`, { method: 'POST' }); location.reload(); };
+
+fetch('/api/spawns').then(r => r.json()).then(s => {
+  const me = s.spawns.find(x => x.id === SID);
+  if (me) { nm.textContent = me.name; url.value = me.url === 'about:blank' ? '' : me.url; }
+});
+connect();
+</script>

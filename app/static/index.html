@@ -1,0 +1,94 @@
+<title>MicroOS — spawns</title>
+<link rel="stylesheet" href="/static/base.css">
+<style>
+  #grid {
+    display: grid; gap: 10px; padding: 16px;
+    grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  }
+  .card {
+    border: 1px solid #21262d; border-radius: 7px; overflow: hidden;
+    background: #161b22; transition: border-color .12s;
+  }
+  .card:hover { border-color: #58a6ff; }
+  .thumb {
+    height: 140px; background: #0d1117 center/cover no-repeat;
+    display: flex; align-items: center; justify-content: center;
+    color: #30363d; font-size: 11px; border-bottom: 1px solid #21262d;
+  }
+  .meta { padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; }
+  .row { display: flex; align-items: center; gap: 6px; }
+  .name { font-weight: 600; color: #e6edf3; }
+  .url { color: #7d8590; font-size: 11px; overflow: hidden;
+         text-overflow: ellipsis; white-space: nowrap; }
+  #empty { padding: 60px; text-align: center; color: #7d8590; }
+</style>
+
+<header>
+  <h1>MicroOS</h1>
+  <span class="stat">spawns <b id="n">0</b></span>
+  <span class="stat">browsers <b id="live">0</b>/<b id="max">0</b></span>
+  <span class="stat">rss <b id="rss">–</b> MB</span>
+  <div class="spacer"></div>
+  <input id="count" type="number" value="1" min="1" max="500" style="width:70px">
+  <button class="primary" onclick="spawn()">+ spawn</button>
+</header>
+
+<div id="ext" hidden>
+  <h2 style="font-size:12px;color:#7d8590;margin:14px 16px 0;font-weight:600;letter-spacing:.5px">
+    LENT TO OTHER APPS</h2>
+  <div id="extgrid" style="display:flex;flex-wrap:wrap;gap:8px;padding:8px 16px"></div>
+</div>
+<div id="grid"></div>
+<div id="empty" hidden>No spawns yet. A spawn costs ~60 KB until it does something.</div>
+
+<script>
+async function refresh() {
+  const [s, st, cdp] = await Promise.all([
+    fetch('/api/spawns').then(r => r.json()),
+    fetch('/api/stats').then(r => r.json()),
+    fetch('/api/cdp/leases').then(r => r.json()),
+  ]);
+  ext.hidden = cdp.leases.length === 0;
+  extgrid.innerHTML = cdp.leases.map(l => `
+    <a class="card" href="/l/${l.id}" style="padding:8px 12px;display:flex;gap:10px;align-items:center">
+      <span class="pill ${l.connected ? 'live' : 'idle'}">${l.connected ? 'running' : 'reserved'}</span>
+      <span class="name">${l.label.replace(/</g, '&lt;')}</span>
+      <span class="stat">${l.age_s}s</span>
+    </a>`).join('');
+  n.textContent = s.spawns.length;
+  live.textContent = s.pool.live;
+  max.textContent = s.pool.max;
+  rss.textContent = st.service_rss_mb ?? '–';
+  empty.hidden = s.spawns.length > 0;
+
+  grid.innerHTML = s.spawns.map(sp => `
+    <div class="card">
+      <a href="/s/${sp.id}">
+        <div class="thumb" style="${sp.has_frame
+          ? `background-image:url(/api/spawns/${sp.id}/frame.jpg?t=${Date.now()})`
+          : ''}">${sp.has_frame ? '' : 'no frame yet'}</div>
+      </a>
+      <div class="meta">
+        <div class="row">
+          <a href="/s/${sp.id}" class="name">${sp.name}</a>
+          <div class="spacer"></div>
+          <span class="pill ${sp.live ? 'live' : sp.status}">${sp.live ? 'browser' : sp.status}</span>
+        </div>
+        <div class="url" title="${sp.url}">${sp.url}</div>
+        <div class="row">
+          <button onclick="release('${sp.id}')">release</button>
+          <button class="danger" onclick="del('${sp.id}')">delete</button>
+        </div>
+      </div>
+    </div>`).join('');
+}
+async function spawn() {
+  await fetch('/api/spawns', { method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ count: +count.value }) });
+  refresh();
+}
+const del = async id => { await fetch('/api/spawns/' + id, { method: 'DELETE' }); refresh(); };
+const release = async id => { await fetch(`/api/spawns/${id}/release`, { method: 'POST' }); refresh(); };
+refresh(); setInterval(refresh, 3000);
+</script>

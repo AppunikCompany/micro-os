@@ -1,0 +1,194 @@
+"""Fast tier: HTTP + parse, no browser.
+
+The probe measured 57% of the corpus usable this way. Those page actions must
+never touch the 4 scarce Chromium workers -- that is what makes 200 spawns fit
+in 2 GB. Classification logic is deliberately the same as probe/probe.py so the
+runtime router and the measurement agree.
+"""
+
+from __future__ import annotations
+
+import re
+from urllib.parse import urljoin
+
+import httpx
+from selectolax.parser import HTMLParser
+
+from netguard import BlockedTarget, assert_public_url, guard_enabled
+
+MAX_REDIRECTS = 5
+
+# A complete, honest header set. The probe found 6/112 URLs that refuse a
+# minimal client but serve this one -- free compatibility, no deception.
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Accept-Encoding": "gzip, deflate, br",
+    "Upgrade-Insecure-Requests": "1",
+}
+
+CHALLENGE_MARKERS = [
+    "just a moment",
+    "enable javascript and cookies to continue",
+    "checking your browser before accessing",
+    "verify you are human",
+    "attention required! | cloudflare",
+    "pardon our interruption",
+]
+
+SPA_ROOT_RE = re.compile(
+    r'<div[^>]+id=["\'](root|app|__next|__nuxt)["\'][^>]*>\s*</div>', re.I
+)
+
+
+def _project(html: str, url: str) -> dict:
+    """Same shape semantic.snapshot() returns, so callers cannot tell which
+    engine served them."""
+    tree = HTMLParser(html)
+    title = tree.css_first("title")
+    title = title.text(strip=True) if title else ""
+    script_bytes = sum(len(n.html or "") for n in tree.css("script"))
+
+    for tag in ("script", "style", "template", "svg", "noscript"):
+        for n in tree.css(tag):
+            n.decompose()
+
+    elements, i = [], 0
+    for node in tree.css(
+        "a[href], button, input, select, textarea, [role=button], [role=link]"
+    ):
+        tag = node.tag
+        attrs = node.attributes
+        ty = (attrs.get("type") or "").lower()
+        if tag == "input" and ty == "hidden":
+            continue
+        label = (
+            attrs.get("aria-label")
+            or attrs.get("placeholder")
+            or node.text(strip=True)
+            or attrs.get("value")
+            or attrs.get("name")
+            or ""
+        ).strip()[:120]
+        href = (attrs.get("href") or "").strip()
+        if not label and not href:
+            continue
+        role = (
+            attrs.get("role")
+            or ("link" if tag == "a" else "button" if tag == "button" else "input")
+        )
+        if tag == "input" and ty in ("submit", "button"):
+            role = "button"
+        i += 1
+        elements.append(
+            {
+                "i": i,
+                "role": role,
+                "label": label,
+                "type": ty,
+                "href": href,
+                "id": attrs.get("id") or "",
+                "name": attrs.get("name") or "",
+                "form": "",
+                "x": 0,
+                "y": 0,
+                "inView": True,
+            }
+        )
+        if i >= 300:
+            break
+
+    body = tree.body
+    text = re.sub(r"\s+", " ", body.text(separator=" ", strip=True) if body else "")
+    return {
+        "url": url,
+        "title": title,
+        "text": text[:12000],
+        "textLen": len(text),
+        "elements": elements,
+        "truncated": i >= 300,
+        "_script_bytes": script_bytes,
+        "_spa_root": bool(SPA_ROOT_RE.search(html[:400000])),
+    }
+
+
+def classify(snap: dict, status: int, html: str) -> str:
+    """T0_USABLE | NEEDS_BROWSER | BLOCKED -- the runtime router's verdict."""
+    low = html[:20000].lower()
+    if any(m in low for m in CHALLENGE_MARKERS) or (
+        status in (401, 403, 429) and len(html) < 4000
+    ):
+        return "BLOCKED"
+    if status >= 400:
+        return "BLOCKED"
+
+    interactive = len(snap["elements"])
+    if snap["textLen"] >= 800 or interactive >= 8:
+        return "T0_USABLE"
+    if snap["textLen"] >= 200 and interactive >= 3:
+        return "T0_USABLE"
+    return "NEEDS_BROWSER"
+
+
+async def fetch(
+    url: str,
+    cookies: dict | None = None,
+    timeout: float = 15.0,
+    transport: httpx.AsyncBaseTransport | None = None,
+    resolve=None,
+) -> dict:
+    """Try the cheap path. Returns {verdict, snapshot, status, ms, bytes}.
+
+    Redirects are followed by hand so every hop passes the public-internet
+    guard -- httpx's automatic following would let a public URL bounce the
+    request into the private network. `transport` / `resolve` are test seams.
+    """
+    import time
+
+    t0 = time.perf_counter()
+    guard = guard_enabled()
+    guard_kwargs = {"resolve": resolve} if resolve else {}
+    current = url
+    async with httpx.AsyncClient(
+        follow_redirects=False, timeout=timeout, headers=HEADERS, cookies=cookies or {}, transport=transport
+    ) as c:
+        try:
+            for _hop in range(MAX_REDIRECTS + 1):
+                if guard:
+                    await assert_public_url(current, **guard_kwargs)
+                r = await c.get(current)
+                location = r.headers.get("location")
+                if r.is_redirect and location:
+                    current = urljoin(str(r.url), location)
+                    continue
+                break
+            else:
+                return {"verdict": "BLOCKED", "error": "Too many redirects", "ms": int((time.perf_counter() - t0) * 1000)}
+        except BlockedTarget as e:
+            return {
+                "verdict": "BLOCKED",
+                "blocked": True,
+                "error": str(e),
+                "url": current,
+                "ms": int((time.perf_counter() - t0) * 1000),
+            }
+        except Exception as e:  # noqa: BLE001
+            return {
+                "verdict": "NEEDS_BROWSER",
+                "error": f"{type(e).__name__}: {e}"[:200],
+                "ms": int((time.perf_counter() - t0) * 1000),
+            }
+
+    html = r.text if r.text else ""
+    snap = _project(html, str(r.url))
+    return {
+        "verdict": classify(snap, r.status_code, html),
+        "snapshot": snap,
+        "status": r.status_code,
+        "bytes": len(r.content),
+        "ms": int((time.perf_counter() - t0) * 1000),
+    }

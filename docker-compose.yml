@@ -1,0 +1,24 @@
+services:
+  microos:
+    build: .
+    # 127.0.0.1 only. The Python pane is arbitrary code execution sitting on
+    # top of your logged-in browser sessions -- reach it over Tailscale or an
+    # SSH tunnel, never a public interface.
+    ports:
+      - "127.0.0.1:8099:8099"
+    volumes:
+      - ./data:/srv/data
+    environment:
+      # Required. Guards the REPL, the dashboard, and the CDP gateway that
+      # lends browser slots to other apps. Open the dashboard once with
+      # http://127.0.0.1:8099/?token=<token> and a cookie keeps you signed in.
+      MICROOS_TOKEN: "${MICROOS_TOKEN:?set MICROOS_TOKEN (e.g. openssl rand -hex 24)}"
+      # Re-measure with bench.py on this box before raising these.
+      MICROOS_MAX_CONTEXTS: "2"     # 2 GB box; 4 on light pages, ~12 on 8 GB
+      MICROOS_NS_CACHE: "50"
+      MICROOS_EXEC_TIMEOUT: "30"
+      MICROOS_CDP_LEASE_TTL: "1800"   # hard cap on one borrowed browser, seconds
+    shm_size: 1gb                   # Chromium crashes on Docker's 64 MB default
+    init: true                      # reap zombie Chromium children
+    mem_limit: 2g
+    restart: unless-stopped

@@ -1,0 +1,423 @@
+"""MicroOS control plane.
+
+One service, two pools, N spawns:
+
+    200 spawn records (SQLite, ~60 KB RAM each)
+        |
+        +-- fast tier   httpx + parse      57% of actions, ~20 ms, no lease
+        +-- browser pool  ~4 Chromium      the hard 43%, ~2 s, leased
+        +-- REPL          namespace only   rehydrated per execution
+
+Bind to 127.0.0.1 and reach it over Tailscale or an SSH tunnel. The REPL is
+arbitrary code execution on top of your logged-in browser sessions; it must
+never listen on a public interface.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+import sys
+from collections import OrderedDict
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+import auth  # noqa: E402
+import fast_tier  # noqa: E402
+import py_exec  # noqa: E402
+import semantic  # noqa: E402
+from browser_pool import BrowserPool  # noqa: E402
+from cdp_gateway import CdpGateway  # noqa: E402
+from read_api import router as read_router  # noqa: E402
+from registry import Registry, SharedSpace  # noqa: E402
+
+STATIC = Path(__file__).parent / "static"
+MAX_CONTEXTS = int(os.getenv("MICROOS_MAX_CONTEXTS", "4"))
+NS_CACHE_SIZE = int(os.getenv("MICROOS_NS_CACHE", "50"))
+EXEC_TIMEOUT = float(os.getenv("MICROOS_EXEC_TIMEOUT", "30"))
+
+reg = Registry()
+pool = BrowserPool(reg, max_contexts=MAX_CONTEXTS)
+gateway = CdpGateway(pool)
+shared = SharedSpace(reg)
+
+# Hot namespaces, LRU-evicted to SQLite. Cold spawns cost nothing in RAM.
+_ns_cache: OrderedDict[str, dict] = OrderedDict()
+
+
+def get_ns(sid: str) -> dict:
+    if sid in _ns_cache:
+        _ns_cache.move_to_end(sid)
+        return _ns_cache[sid]
+    row = reg.get(sid)
+    ns = py_exec.load_ns(row["namespace"] if row else None)
+    _ns_cache[sid] = ns
+    while len(_ns_cache) > NS_CACHE_SIZE:
+        old_sid, old_ns = _ns_cache.popitem(last=False)
+        reg.update(old_sid, namespace=py_exec.dump_ns(old_ns))
+    return ns
+
+
+def save_ns(sid: str) -> None:
+    if sid in _ns_cache:
+        reg.update(sid, namespace=py_exec.dump_ns(_ns_cache[sid]))
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await pool.start()
+    gateway.start()
+    if not auth.token_enabled():
+        print("[microos] MICROOS_TOKEN unset: open access, CDP gateway disabled")
+    yield
+    await gateway.stop()
+    for sid in list(_ns_cache):
+        save_ns(sid)
+    await pool.stop()
+
+
+app = FastAPI(title="MicroOS", lifespan=lifespan)
+app.add_middleware(auth.TokenMiddleware)
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
+app.include_router(gateway.router)
+app.include_router(read_router)
+
+
+@app.get("/healthz")
+async def healthz() -> dict:
+    """Unauthenticated liveness probe. Reveals nothing but capacity."""
+    st = pool.stats()
+    return {"ok": True, "slots": st["max"], "used": st["live"]}
+
+
+def row_json(r) -> dict:
+    d = dict(r)
+    d.pop("namespace", None)
+    d.pop("storage", None)
+    d.pop("last_frame", None)
+    d["has_frame"] = bool(r["last_frame"])
+    return d
+
+
+# ---- pages ------------------------------------------------------------
+@app.get("/", response_class=HTMLResponse)
+async def index() -> str:
+    return (STATIC / "index.html").read_text()
+
+
+@app.get("/l/{lease_id}", response_class=HTMLResponse)
+async def lease_page(lease_id: str) -> str:
+    return (STATIC / "lease.html").read_text()
+
+
+@app.get("/s/{sid}", response_class=HTMLResponse)
+async def spawn_page(sid: str) -> str:
+    if not reg.get(sid):
+        raise HTTPException(404, "no such spawn")
+    return (STATIC / "spawn.html").read_text()
+
+
+# ---- spawn CRUD -------------------------------------------------------
+@app.get("/api/spawns")
+async def list_spawns() -> dict:
+    live = set(pool.active())
+    return {
+        "spawns": [{**row_json(r), "live": r["id"] in live} for r in reg.list()],
+        "pool": pool.stats(),
+    }
+
+
+@app.post("/api/spawns")
+async def create_spawn(req: Request) -> dict:
+    body = await req.json() if await req.body() else {}
+    count = int(body.get("count", 1))
+    if count > 1:
+        ids = reg.bulk_create(count, body.get("prefix", "box"))
+        return {"ids": ids, "count": len(ids)}
+    return {"ids": [reg.create(body.get("name", ""))], "count": 1}
+
+
+@app.delete("/api/spawns/{sid}")
+async def delete_spawn(sid: str) -> dict:
+    await pool.release(sid)
+    _ns_cache.pop(sid, None)
+    reg.delete(sid)
+    return {"ok": True}
+
+
+@app.post("/api/spawns/{sid}/release")
+async def release_spawn(sid: str) -> dict:
+    await pool.release(sid)
+    return {"ok": True}
+
+
+@app.get("/api/spawns/{sid}/frame.jpg")
+async def frame(sid: str) -> Response:
+    row = reg.get(sid)
+    if not row or not row["last_frame"]:
+        raise HTTPException(404, "no frame yet")
+    return Response(row["last_frame"], media_type="image/jpeg")
+
+
+@app.get("/api/spawns/{sid}/events")
+async def events(sid: str) -> dict:
+    return {"events": [dict(e) for e in reg.events(sid)]}
+
+
+# ---- navigation: the router that keeps Chromium scarce ----------------
+async def route_goto(sid: str, url: str, force_browser: bool = False) -> dict:
+    """Fast tier first. Chromium only when the cheap path cannot serve it."""
+    if not force_browser and sid not in pool.active():
+        res = await fast_tier.fetch(url)
+        if res["verdict"] == "T0_USABLE":
+            snap = res["snapshot"]
+            reg.update(sid, url=snap["url"], title=snap.get("title", ""))
+            reg.log(sid, "fast", f"{url} ({res['ms']}ms, no lease)")
+            return {"tier": "fast", "ms": res["ms"], "snapshot": snap}
+        reg.log(sid, "escalate", f"{url}: {res['verdict']} -> browser")
+
+    lease = await pool.lease(sid)
+    pool.pin(sid)
+    try:
+        await lease.page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        snap = await semantic.snapshot_settled(lease.page)
+        reg.update(sid, url=snap["url"], title=snap.get("title", ""))
+        reg.log(sid, "browser", f"{url} (leased)")
+        return {"tier": "browser", "snapshot": snap}
+    finally:
+        pool.pin(sid, -1)
+
+
+@app.post("/api/spawns/{sid}/goto")
+async def goto(sid: str, req: Request) -> dict:
+    if not reg.get(sid):
+        raise HTTPException(404, "no such spawn")
+    body = await req.json()
+    url = body.get("url", "").strip()
+    if not url:
+        raise HTTPException(400, "url required")
+    if not url.startswith(("http://", "https://", "about:")):
+        url = "https://" + url
+    try:
+        res = await route_goto(sid, url, bool(body.get("browser")))
+    except Exception as e:  # noqa: BLE001
+        reg.log(sid, "error", str(e)[:400])
+        raise HTTPException(502, str(e)[:400]) from e
+    res["text"] = semantic.render(res["snapshot"], with_text=False)
+    return res
+
+
+@app.get("/api/spawns/{sid}/semantic")
+async def semantic_view(sid: str) -> dict:
+    """The agent-readable projection -- MicroOS's format, Chromium's DOM."""
+    if sid in pool.active():
+        lease = await pool.lease(sid)
+        snap = await semantic.snapshot_settled(lease.page)
+        return {"tier": "browser", "text": semantic.render(snap), "snapshot": snap}
+    row = reg.get(sid)
+    if not row:
+        raise HTTPException(404, "no such spawn")
+    res = await fast_tier.fetch(row["url"])
+    if res["verdict"] != "T0_USABLE":
+        raise HTTPException(409, "page needs a browser; open it to lease one")
+    return {
+        "tier": "fast",
+        "text": semantic.render(res["snapshot"]),
+        "snapshot": res["snapshot"],
+    }
+
+
+# ---- REPL -------------------------------------------------------------
+def repl_bindings(sid: str) -> dict:
+    """What a spawn's Python can reach. Rebound every execution."""
+
+    async def _browser():
+        lease = await pool.lease(sid)
+        return lease.page
+
+    async def _goto(url: str, browser: bool = False):
+        if not url.startswith(("http://", "https://")):
+            url = "https://" + url
+        return await route_goto(sid, url, browser)
+
+    async def _read(text: bool = True):
+        if sid in pool.active():
+            lease = await pool.lease(sid)
+            snap = await semantic.snapshot_settled(lease.page)
+            return semantic.render(snap, with_text=text)
+        row = reg.get(sid)
+        res = await fast_tier.fetch(row["url"])
+        snap = res.get("snapshot")
+        return semantic.render(snap, with_text=text) if snap else res.get("error", "")
+
+    lease = pool._leases.get(sid)
+    return {
+        "page": lease.page if lease else None,
+        "browser": _browser,
+        "goto": _goto,
+        "read": _read,
+        "fetch_fast": fast_tier.fetch,
+        "offload": py_exec.offload,
+        "shared": shared,
+        "spawn": row_json(reg.get(sid)),
+    }
+
+
+@app.post("/api/spawns/{sid}/exec")
+async def execute(sid: str, req: Request) -> dict:
+    if not reg.get(sid):
+        raise HTTPException(404, "no such spawn")
+    code = (await req.json()).get("code", "")
+    if not code.strip():
+        return {"ok": True, "stdout": "", "result": None, "error": ""}
+
+    ns = get_ns(sid)
+    ns.update(repl_bindings(sid))
+    reg.update(sid, status="running")
+    try:
+        out = await py_exec.run(code, ns, timeout=EXEC_TIMEOUT)
+    finally:
+        for k in py_exec.EPHEMERAL:
+            ns.pop(k, None)
+        save_ns(sid)
+        reg.update(sid, status="leased" if sid in pool.active() else "idle")
+
+    reg.log(sid, "exec", code.strip()[:300])
+    if out["error"]:
+        reg.log(sid, "error", out["error"][-400:])
+    return out
+
+
+# ---- live screen ------------------------------------------------------
+@app.websocket("/ws/{sid}/screen")
+async def screen(ws: WebSocket, sid: str) -> None:
+    """CDP screencast out, input events in. Pins the lease while watched."""
+    await ws.accept()
+    if not reg.get(sid):
+        await ws.close(code=4004)
+        return
+
+    try:
+        lease = await pool.lease(sid)
+    except RuntimeError as e:
+        await ws.send_json({"type": "error", "message": str(e)})
+        await ws.close()
+        return
+
+    pool.pin(sid)
+    page, cdp = lease.page, None
+    loop = asyncio.get_running_loop()
+    frames: asyncio.Queue = asyncio.Queue(maxsize=2)
+
+    def on_frame(params: dict) -> None:
+        # Drop frames rather than buffer them: a slow viewer must not become
+        # a memory leak on a 2 GB box.
+        if frames.full():
+            try:
+                frames.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        frames.put_nowait(params)
+
+    try:
+        cdp = await lease.context.new_cdp_session(page)
+        cdp.on("Page.screencastFrame", on_frame)
+        await cdp.send(
+            "Page.startScreencast",
+            {"format": "jpeg", "quality": 55, "maxWidth": 1280, "maxHeight": 800},
+        )
+        await ws.send_json({"type": "hello", "url": page.url, "title": await page.title()})
+
+        async def pump() -> None:
+            n = 0
+            while True:
+                params = await frames.get()
+                data = params["data"]
+                await ws.send_json({"type": "frame", "data": data})
+                try:
+                    await cdp.send(
+                        "Page.screencastFrameAck", {"sessionId": params["sessionId"]}
+                    )
+                except Exception:  # noqa: BLE001 - page navigated mid-ack
+                    pass
+                n += 1
+                if n % 20 == 0:  # thumbnail for the grid, cheaply
+                    reg.update(sid, last_frame=base64.b64decode(data), url=page.url)
+
+        pumper = loop.create_task(pump())
+        try:
+            while True:
+                msg = json.loads(await ws.receive_text())
+                await handle_input(sid, page, msg)
+                pool.pin(sid, 0)
+        finally:
+            pumper.cancel()
+
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:  # noqa: BLE001
+        reg.log(sid, "error", f"screen: {e}"[:400])
+    finally:
+        pool.pin(sid, -1)
+        if cdp:
+            try:
+                await cdp.send("Page.stopScreencast")
+                await cdp.detach()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+async def handle_input(sid: str, page, msg: dict) -> None:
+    """Inject a viewer's click/key straight into the real page."""
+    t = msg.get("type")
+    try:
+        if t == "click":
+            await page.mouse.click(msg["x"], msg["y"], button=msg.get("button", "left"))
+        elif t == "move":
+            await page.mouse.move(msg["x"], msg["y"])
+        elif t == "scroll":
+            await page.mouse.move(msg.get("x", 640), msg.get("y", 400))
+            await page.mouse.wheel(0, msg.get("dy", 0))
+        elif t == "key":
+            await page.keyboard.press(msg["key"])
+        elif t == "text":
+            await page.keyboard.type(msg["text"], delay=12)
+        elif t == "goto":
+            await page.goto(msg["url"], wait_until="domcontentloaded", timeout=30000)
+        elif t == "back":
+            await page.go_back()
+        elif t == "reload":
+            await page.reload()
+    except Exception as e:  # noqa: BLE001
+        reg.log(sid, "error", f"input {t}: {e}"[:200])
+
+
+# ---- health -----------------------------------------------------------
+@app.get("/api/stats")
+async def stats() -> JSONResponse:
+    rss = None
+    try:
+        import resource
+
+        ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        # Linux reports KB, macOS bytes.
+        rss = ru // 1024 if sys.platform == "linux" else ru // (1024 * 1024)
+    except Exception:  # noqa: BLE001
+        pass
+    return JSONResponse(
+        {
+            "spawns": len(reg.list()),
+            "pool": pool.stats(),
+            "ns_cached": len(_ns_cache),
+            "cdp_leases": len(gateway.leases),
+            "service_rss_mb": rss,
+        }
+    )

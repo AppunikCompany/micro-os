@@ -1,0 +1,7 @@
+fastapi>=0.115
+uvicorn[standard]>=0.32
+playwright>=1.49
+httpx[http2]>=0.28
+selectolax>=0.3.21
+cloudpickle>=3.1
+websockets>=13
