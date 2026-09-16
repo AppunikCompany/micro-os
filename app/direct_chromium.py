@@ -37,6 +37,34 @@ def kill_all() -> None:
         _LIVE_PIDS.discard(pid)
 
 
+def reap_orphans() -> int:
+    """Kill Chromium left behind by an earlier MicroOS that was killed outright.
+
+    On Linux the kernel does this (PR_SET_PDEATHSIG); elsewhere a hard-killed
+    MicroOS leaves its Chromium running. Only processes that were re-parented
+    to init AND use our own profile directory are touched.
+    """
+    import subprocess  # noqa: PLC0415
+
+    try:
+        out = subprocess.run(["ps", "-Ao", "pid=,ppid=,command="], capture_output=True, text=True, timeout=5).stdout
+    except Exception:  # noqa: BLE001
+        return 0
+    killed = 0
+    for line in out.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3 or parts[1] != "1" or "--user-data-dir=" not in parts[2] or "microos-chromium-" not in parts[2]:
+            continue
+        try:
+            os.kill(int(parts[0]), 9)
+            killed += 1
+        except (OSError, ValueError):
+            pass
+    if killed:
+        print(f"[microos] reaped {killed} orphaned Chromium process(es) from an earlier run", flush=True)
+    return killed
+
+
 def _die_with_parent() -> None:
     """Linux: have the kernel kill Chromium if MicroOS itself dies (even SIGKILL).
     Playwright's driver pipe used to guarantee this; without it Chromium would outlive us."""
@@ -160,6 +188,7 @@ class DirectChromium:
                 "No Chromium found. Install it with `playwright install --only-shell chromium` "
                 "or set MICROOS_CHROMIUM_EXECUTABLE."
             )
+        reap_orphans()
         self._profile = tempfile.mkdtemp(prefix="microos-chromium-")
         headless_shell = "headless_shell" in exe or exe.endswith("chrome-headless-shell")
         args = chromium_args(self.cdp_port, self._profile, self.proxy_url, self.window, headless_shell)

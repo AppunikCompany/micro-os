@@ -69,6 +69,17 @@ async def main():
     check(pool.healthy and pool.restarts == 1 and await version() == 200, f"relaunched after a crash (restarts={pool.restarts})")
     new_pid = pool._direct.proc.pid  # noqa: SLF001
 
+    # An orphan from a hard-killed MicroOS (re-parented to init) is reaped on the next start.
+    import direct_chromium  # noqa: PLC0415
+
+    orphan = subprocess.Popen(
+        ["/bin/sh", "-c", f"'{sys.executable}' -c 'import time; time.sleep(60)' --user-data-dir=/tmp/microos-chromium-orphan &"],
+    )
+    orphan.wait()
+    await asyncio.sleep(0.5)
+    reaped = direct_chromium.reap_orphans()
+    check(reaped >= 1, f"orphaned Chromium from an earlier run is reaped ({reaped})")
+
     await pool.stop()
     await asyncio.sleep(0.5)
     gone = subprocess.run(["ps", "-p", str(new_pid)], capture_output=True).returncode != 0
