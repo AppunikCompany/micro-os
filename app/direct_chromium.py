@@ -107,6 +107,7 @@ def find_chromium_executable() -> str | None:
     full: list[str] = []
     for d in _browsers_dirs():
         shells += glob.glob(str(d / "chromium_headless_shell-*" / "chrome-headless-shell-*" / "chrome-headless-shell"))
+        shells += glob.glob(str(d / "chromium_headless_shell-*" / "chrome-linux" / "headless_shell"))
         full += glob.glob(str(d / "chromium-*" / "chrome-linux*" / "chrome"))
         full += glob.glob(str(d / "chromium-*" / "chrome-mac*" / "*.app" / "Contents" / "MacOS" / "*"))
     for candidates in (shells, full):
