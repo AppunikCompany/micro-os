@@ -34,6 +34,7 @@ import websockets
 from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
 
 import auth
+import tenants
 from browser_pool import CDP_PORT, BrowserPool, PoolFull
 from egress_proxy import EgressProxy, Policy, Upstream, proxy_enabled
 from proxy_pool import Proxy, ProxyPool
@@ -68,6 +69,9 @@ class ExtLease:
     # chains to it. Both None means the lease goes out MicroOS's own IP.
     proxy: Proxy | None = None
     egress: EgressProxy | None = None
+    tenant: str = "default"
+    # Target ids this lease owns, so the CDP filter hides everyone else's.
+    target_ids: set[str] = field(default_factory=set)
 
 
 class CdpGateway:
@@ -148,8 +152,76 @@ class CdpGateway:
             except Exception as e:  # noqa: BLE001 - already gone is the common case
                 print(f"[cdp] dispose for {lease_id} failed: {e}")
 
+        t = tenants.registry().get(lease.tenant)
+        if t is not None:
+            t.on_end()
         await self.pool.release_external(lease_id)
         print(f"[cdp] lease {lease_id} ({lease.label}) ended: {reason}")
+
+    # CDP methods that name a targetId a lease must own to use.
+    _TARGET_ID_METHODS = frozenset({
+        "Target.attachToTarget", "Target.getTargetInfo", "Target.activateTarget",
+        "Target.closeTarget", "Target.exposeDevToolsProtocol",
+    })
+
+    def _foreign_target_request(self, lease: "ExtLease", msg: str) -> int | None:
+        """If the client asks to touch a target this lease doesn't own, return
+        the request id to answer with an error; otherwise None (allow)."""
+        try:
+            data = json.loads(msg)
+        except (ValueError, TypeError):
+            return None
+        if data.get("method") in self._TARGET_ID_METHODS:
+            tid = (data.get("params") or {}).get("targetId")
+            if tid and tid not in lease.target_ids:
+                return data.get("id", 0)
+        return None
+
+    def _owns_context(self, lease: "ExtLease", info: dict) -> bool:
+        return info.get("browserContextId", "__default__") in lease.contexts
+
+    def _filter_upstream(self, lease: "ExtLease", msg: str) -> str | None:
+        """Hide other tenants' targets from this lease. Returns the (possibly
+        rewritten) message to send, or None to drop it entirely.
+
+        A lease only ever learns about targets in its own browser contexts, so
+        it cannot discover -- and therefore cannot attach to -- another lease's
+        pages sharing the same Chromium.
+        """
+        try:
+            data = json.loads(msg)
+        except (ValueError, TypeError):
+            return msg
+        method = data.get("method")
+        params = data.get("params") or {}
+
+        # Response to Target.getTargets: keep only our own targets.
+        if "result" in data and isinstance(data["result"], dict) and "targetInfos" in data["result"]:
+            kept = [t for t in data["result"]["targetInfos"] if self._owns_context(lease, t)]
+            for t in kept:
+                lease.target_ids.add(t.get("targetId", ""))
+            data["result"]["targetInfos"] = kept
+            return json.dumps(data)
+
+        if method in ("Target.targetCreated", "Target.targetInfoChanged"):
+            info = params.get("targetInfo") or {}
+            if not self._owns_context(lease, info):
+                return None
+            lease.target_ids.add(info.get("targetId", ""))
+            return msg
+        if method == "Target.attachedToTarget":
+            info = params.get("targetInfo") or {}
+            if not self._owns_context(lease, info):
+                return None
+            lease.target_ids.add(info.get("targetId", ""))
+            return msg
+        if method == "Target.targetDestroyed":
+            tid = params.get("targetId")
+            if tid and tid not in lease.target_ids:
+                return None
+            lease.target_ids.discard(tid or "")
+            return msg
+        return msg
 
     def _rewrite_client_message(self, lease: "ExtLease", msg: str) -> str:
         """Rewrite a client->Chromium CDP message before forwarding.
@@ -209,11 +281,19 @@ class CdpGateway:
             body = await req.json() if await req.body() else {}
             label = str(body.get("label", "external"))[:120]
             wait_s = min(float(body.get("wait_s", 60)), 600.0)
-            lease = ExtLease(id=secrets.token_hex(16), label=label)
+            tenant = tenants.registry().get(req.scope.get("microos_tenant", "default"))
+            if tenant is not None:
+                ok, why = tenant.can_lease()
+                if not ok:
+                    raise HTTPException(429, why)
+            lease = ExtLease(id=secrets.token_hex(16), label=label,
+                             tenant=tenant.id if tenant else "default")
             try:
                 await self.pool.acquire_external(lease.id, wait_s)
             except PoolFull as e:
                 raise HTTPException(429, str(e)) from e
+            if tenant is not None:
+                tenant.on_start()
 
             # Assign an outbound proxy for this lease. `proxy`: "none" opts out,
             # a label pins a region, absent rotates across the pool.
@@ -233,18 +313,29 @@ class CdpGateway:
                 "lease_id": lease.id,
                 "ws_path": f"/cdp/{lease.id}",
                 "watch_path": f"/l/{lease.id}",
-                "ttl_s": LEASE_TTL,
+                "ttl_s": (tenant.lease_ttl(LEASE_TTL) if tenant else LEASE_TTL),
                 "exit": lease.proxy.label if lease.proxy else "direct",
+                "tenant": lease.tenant,
             }
 
         @r.delete("/api/cdp/leases/{lease_id}")
-        async def delete(lease_id: str) -> dict:
+        async def delete(lease_id: str, req: Request) -> dict:
+            lease = self.leases.get(lease_id)
+            reg = tenants.registry()
+            caller = req.scope.get("microos_tenant", "default")
+            if lease and reg.multi and lease.tenant != caller:
+                raise HTTPException(404, "no such lease")
             await self.end(lease_id, "released by client")
             return {"ok": True}
 
         @r.get("/api/cdp/leases")
-        async def listing() -> dict:
+        async def listing(req: Request) -> dict:
             now = time.time()
+            reg = tenants.registry()
+            caller = req.scope.get("microos_tenant", "default")
+            # One tenant sees only its own leases; a single-key deploy sees all.
+            visible = [l for l in self.leases.values() if not reg.multi or l.tenant == caller]
+            mine = reg.get(caller)
             return {
                 "enabled": auth.token_enabled(),
                 "leases": [
@@ -255,16 +346,20 @@ class CdpGateway:
                         "connected": l.connected,
                         "contexts": len(l.contexts),
                         "exit": l.proxy.label if l.proxy else "direct",
+                        "tenant": l.tenant,
                     }
-                    for l in self.leases.values()
+                    for l in visible
                 ],
                 "proxies": self.proxies.stats(),
+                "tenant": mine.public(now) if mine else None,
             }
 
         @r.websocket("/cdp/{lease_id}")
         async def proxy(ws: WebSocket, lease_id: str) -> None:
             lease = self.leases.get(lease_id)
-            if not lease or not auth.token_enabled():
+            reg = tenants.registry()
+            caller = ws.scope.get("microos_tenant", "default")
+            if not lease or not auth.token_enabled() or (reg.multi and lease.tenant != caller):
                 await reject(ws, 4404)
                 return
             if lease.connected:
@@ -303,8 +398,15 @@ class CdpGateway:
         async def client_to_up() -> None:
             while True:
                 msg = await client.receive_text()
-                msg = self._rewrite_client_message(lease, msg)
-                await up.send(msg)
+                # Isolation: block a lease from touching a target it doesn't own,
+                # so it can't reach another tenant's page even by guessing an id.
+                block_id = self._foreign_target_request(lease, msg)
+                if block_id is not None:
+                    await client.send_text(json.dumps({
+                        "id": block_id, "error": {"code": -32602, "message": "No such target (out of scope)"},
+                    }))
+                    continue
+                await up.send(self._rewrite_client_message(lease, msg))
 
         async def up_to_client() -> None:
             async for msg in up:
@@ -318,7 +420,9 @@ class CdpGateway:
                                 lease.contexts.add(ctx_id)
                     except ValueError:
                         pass
-                await client.send_text(msg if isinstance(msg, str) else msg.decode())
+                out = self._filter_upstream(lease, msg if isinstance(msg, str) else msg.decode())
+                if out is not None:
+                    await client.send_text(out)
 
         tasks = [asyncio.create_task(client_to_up()), asyncio.create_task(up_to_client())]
         try:

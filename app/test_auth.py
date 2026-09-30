@@ -21,7 +21,7 @@ def check(ok, msg):
 env = {k: v for k, v in os.environ.items() if k not in ("MICROOS_TOKEN", "MICROOS_ALLOW_NO_TOKEN")}
 env["PORT"] = "0"
 r = subprocess.run([sys.executable, str(HERE / "serve.py")], env=env, capture_output=True, text=True, timeout=60)
-check(r.returncode != 0 and "MICROOS_TOKEN is not set" in (r.stderr + r.stdout), "serve.py refuses to start without MICROOS_TOKEN")
+check(r.returncode != 0 and "Refusing to start" in (r.stderr + r.stdout), "serve.py refuses to start with no API keys configured")
 
 # ---- middleware ----
 os.environ["MICROOS_TOKEN"] = "s3cret"

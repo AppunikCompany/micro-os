@@ -18,28 +18,36 @@ import os
 from http.cookies import SimpleCookie
 from urllib.parse import parse_qs, urlencode
 
+import tenants
+
 TOKEN = os.getenv("MICROOS_TOKEN", "").strip()
 COOKIE = "microos_token"
 OPEN_PATHS = ("/static/", "/healthz")
 
 
 def token_enabled() -> bool:
-    return bool(TOKEN)
+    """True when the gateway and API are usable -- any tenant is configured
+    (a keyed one, or the explicit no-auth laptop tenant)."""
+    return bool(tenants.registry().by_key)
 
 
 def require_configured() -> None:
-    """Fail closed: without a token the REPL is arbitrary code execution for
+    """Fail closed: without any key the REPL is arbitrary code execution for
     anything that can reach the port, and on Docker or Railway that is every
     neighbouring service. Only an explicit opt-out runs open."""
-    if TOKEN:
+    reg = tenants.registry()
+    if reg.open_access:
+        print("[microos] running with NO access control (laptop use only)")
         return
-    if os.getenv("MICROOS_ALLOW_NO_TOKEN", "").strip() in ("1", "true", "yes"):
-        print("[microos] MICROOS_ALLOW_NO_TOKEN set: running with NO access control (laptop use only)")
+    if reg.by_key:
+        n = len(reg.by_key)
+        print(f"[microos] access control on ({n} API key{'s' if n != 1 else ''})")
         return
     raise SystemExit(
-        "MICROOS_TOKEN is not set. Refusing to start: the REPL and browser control would be open "
+        "No API keys configured. Refusing to start: the REPL and browser control would be open "
         "to anything that can reach this port. Set MICROOS_TOKEN (openssl rand -hex 24), or "
-        "MICROOS_ALLOW_NO_TOKEN=1 for a laptop bound to 127.0.0.1."
+        "MICROOS_KEYS / MICROOS_KEYS_FILE for multiple tenants, or MICROOS_ALLOW_NO_TOKEN=1 "
+        "for a laptop bound to 127.0.0.1."
     )
 
 
@@ -60,8 +68,13 @@ def _presented(scope) -> tuple[str, bool]:
     return "", False
 
 
+def resolve(token: str):
+    """Presented token -> Tenant or None."""
+    return tenants.registry().resolve(token)
+
+
 def valid(token: str) -> bool:
-    return bool(TOKEN) and hmac.compare_digest(token.encode(), TOKEN.encode())
+    return resolve(token) is not None
 
 
 class TokenMiddleware:
@@ -71,13 +84,20 @@ class TokenMiddleware:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] not in ("http", "websocket") or not TOKEN:
+        if scope["type"] not in ("http", "websocket"):
+            return await self.app(scope, receive, send)
+        reg = tenants.registry()
+        if reg.open_access:
+            # No auth: still tag the single tenant so downstream quotas/scoping work.
+            only = next(iter(reg.by_key.values()))
+            scope["microos_tenant"] = only.id
             return await self.app(scope, receive, send)
         if scope["path"].startswith(OPEN_PATHS):
             return await self.app(scope, receive, send)
 
         token, from_query = _presented(scope)
-        if not valid(token):
+        tenant = reg.resolve(token)
+        if tenant is None:
             if scope["type"] == "websocket":
                 # Accept, then close: rejecting the upgrade outright surfaces as
                 # a bare 1006 in browsers, indistinguishable from a network drop.
@@ -96,7 +116,7 @@ class TokenMiddleware:
             return
 
         if from_query and scope["type"] == "http":
-            cookie = f"{COOKIE}={TOKEN}; Path=/; HttpOnly; SameSite=Strict"
+            cookie = f"{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict"
             if scope.get("method") == "GET":
                 # Set the cookie and bounce to the same URL without ?token, so
                 # the secret doesn't stay in history, bookmarks or Referer.
@@ -116,5 +136,7 @@ class TokenMiddleware:
                     message.setdefault("headers", []).append((b"set-cookie", cookie.encode()))
                 await send(message)
 
+            scope["microos_tenant"] = tenant.id
             return await self.app(scope, receive, send_with_cookie)
+        scope["microos_tenant"] = tenant.id
         return await self.app(scope, receive, send)
