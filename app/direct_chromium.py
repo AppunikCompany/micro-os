@@ -159,6 +159,8 @@ def chromium_args(cdp_port: int, user_data_dir: str, proxy_url: str | None, wind
         # Every request goes through the egress proxy -- including loopback,
         # which Chromium would otherwise bypass (Playwright adds this too).
         args += [f"--proxy-server={proxy_url}", "--proxy-bypass-list=<-loopback>"]
+    from stealth import stealth_launch_flags
+    args += stealth_launch_flags()
     args += shlex.split(os.getenv("MICROOS_CHROMIUM_ARGS", ""))
     args.append("about:blank")
     return args

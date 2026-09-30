@@ -24,6 +24,8 @@ from typing import TYPE_CHECKING
 
 from direct_chromium import DirectChromium, direct_mode_enabled
 from egress_proxy import EgressProxy, proxy_enabled
+import stealth as stealth_mod
+from cursor import CURSOR_JS, cursor_enabled
 
 if TYPE_CHECKING:  # Playwright is only imported when it's actually used (not in worker mode).
     from playwright.async_api import Browser, BrowserContext, Page
@@ -117,6 +119,7 @@ class BrowserPool:
                 # gateway in cdp_gateway.py, never directly.
                 f"--remote-debugging-port={CDP_PORT}",
                 "--remote-debugging-address=127.0.0.1",
+                *stealth_mod.stealth_launch_flags(),
                 *extra,
             ]
         )
@@ -201,9 +204,13 @@ class BrowserPool:
 
             ctx = await self._browser.new_context(
                 viewport=VIEWPORT,
-                user_agent=UA,
+                user_agent=stealth_mod.DEFAULT_UA if stealth_mod.stealth_enabled() else UA,
                 storage_state=self._storage_for(spawn_id),
             )
+            if stealth_mod.stealth_enabled():
+                await ctx.add_init_script(stealth_mod.STEALTH_JS)
+            if cursor_enabled():
+                await ctx.add_init_script(CURSOR_JS)
             page = await ctx.new_page()
             lease = Lease(spawn_id, ctx, page)
             self._leases[spawn_id] = lease

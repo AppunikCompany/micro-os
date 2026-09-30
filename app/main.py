@@ -34,6 +34,7 @@ import auth  # noqa: E402
 from mode import WorkerModeMiddleware, worker_mode  # noqa: E402
 import extract as extractor  # noqa: E402
 import fast_tier  # noqa: E402
+import humanize  # noqa: E402
 import py_exec  # noqa: E402
 import semantic  # noqa: E402
 from browser_pool import BrowserPool  # noqa: E402
@@ -309,6 +310,9 @@ async def act(sid: str, req: Request) -> dict:
     pool.pin(sid)
     body = await req.json()
     action = str(body.get("action", "")).lower()
+    # Natural, unhurried mouse/keyboard (curved paths, dwell, typing jitter).
+    # Not fast/random -- that reads as a bot. See humanize.py.
+    human = bool(body.get("humanize"))
     page = lease.page
     try:
         if action in ("click", "fill"):
@@ -316,15 +320,21 @@ async def act(sid: str, req: Request) -> dict:
             el = next((e for e in _last_snapshot.get(sid, {}).get("elements", []) if e["i"] == ref), None)
             if not el:
                 raise HTTPException(400, f"no element [{ref}] in the last read; read the page again")
-            await page.mouse.click(el["x"], el["y"])
+            if human:
+                await humanize.human_click(page, el["x"], el["y"])
+            else:
+                await page.mouse.click(el["x"], el["y"])
             if action == "fill":
-                await page.keyboard.type(str(body.get("text", ""))[:2000], delay=10)
+                text = str(body.get("text", ""))[:2000]
+                await (humanize.human_type(page, text) if human else page.keyboard.type(text, delay=10))
         elif action == "type":
-            await page.keyboard.type(str(body.get("text", ""))[:2000], delay=10)
+            text = str(body.get("text", ""))[:2000]
+            await (humanize.human_type(page, text) if human else page.keyboard.type(text, delay=10))
         elif action == "key":
             await page.keyboard.press(str(body.get("key", "Enter"))[:20])
         elif action == "scroll":
-            await page.mouse.wheel(0, int(body.get("dy", 600)))
+            dy = int(body.get("dy", 600))
+            await (humanize.human_scroll(page, dy) if human else page.mouse.wheel(0, dy))
         elif action == "back":
             await page.go_back(timeout=30000)
         elif action == "reload":

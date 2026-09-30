@@ -87,12 +87,12 @@ def tool_open(url: str) -> str:
         return r.json()["text"]
 
 
-def tool_act(action: str, ref: int | None = None, text: str = "", key: str = "Enter", dy: int = 600) -> str:
+def tool_act(action: str, ref: int | None = None, text: str = "", key: str = "Enter", dy: int = 600, humanize: bool = False) -> str:
     with _client() as c:
         sid = _state["sid"]
         if not sid:
             return "No open tab. Call `open(url)` first."
-        body: dict = {"action": action}
+        body: dict = {"action": action, "humanize": humanize}
         if ref is not None:
             body["ref"] = ref
         if text:
@@ -156,10 +156,11 @@ TOOLS = [
                 "text": {"type": "string", "description": "text for fill/type"},
                 "key": {"type": "string", "description": "key for action=key (Enter, Tab, …)"},
                 "dy": {"type": "integer", "description": "pixels for action=scroll"},
+                "humanize": {"type": "boolean", "description": "natural (unhurried) mouse/typing motion"},
             },
             "required": ["action"],
         },
-        "fn": lambda a: tool_act(a["action"], a.get("ref"), a.get("text", ""), a.get("key", "Enter"), a.get("dy", 600)),
+        "fn": lambda a: tool_act(a["action"], a.get("ref"), a.get("text", ""), a.get("key", "Enter"), a.get("dy", 600), a.get("humanize", False)),
     },
     {
         "name": "read",

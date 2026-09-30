@@ -230,6 +230,25 @@ Or call the HTTP API directly: `POST /api/read` (browserless), and per spawn
 `POST /api/spawns/{id}/goto`, `GET /api/spawns/{id}/semantic`,
 `POST /api/spawns/{id}/act`.
 
+## Looking human (optional)
+
+For sites that fingerprint automation. **Low value for your own or cooperative
+sites** — they don't run behavioral checks — and it's a reduction, not a cloak.
+
+- **Stealth** (`MICROOS_STEALTH=1`): removes the common tells — `navigator.webdriver`,
+  a missing `window.chrome`, empty plugins, a `HeadlessChrome` UA, software WebGL —
+  and adds the launch flags. Applies to MicroOS's own browsing; borrowed CDP
+  browsers get the flags, and a client can add the same init script its side.
+- **Natural input** (`act` with `humanize: true`): curved, eased mouse paths with
+  a slight overshoot, a dwell before clicking, and uneven typing. Deliberately
+  **not** fast or random — teleporting cursors and random clicks are themselves
+  a bot signal.
+- **Visible cursor** (`MICROOS_CURSOR=1`): a synthetic pointer in the watch view
+  so a human watching the screencast sees the mouse move and click.
+
+Honest limit: this beats common checks, not top-tier systems (Cloudflare
+Turnstile, DataDome fully). For sites that actively fight bots, use their API.
+
 ## Access control
 
 Every request needs the token: `Authorization: Bearer …`, `?token=…`, or the
