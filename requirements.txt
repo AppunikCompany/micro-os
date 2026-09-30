@@ -5,3 +5,4 @@ httpx[http2]>=0.28
 selectolax>=0.3.21
 cloudpickle>=3.1
 websockets>=13
+cryptography>=42

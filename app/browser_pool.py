@@ -308,6 +308,17 @@ class BrowserPool:
         }
 
     # ---- identity on disk -----------------------------------------------
+    async def export_session(self, spawn_id: str) -> dict:
+        """Current storage_state (cookies + localStorage) of a leased spawn."""
+        lease = self._leases.get(spawn_id)
+        if not lease:
+            raise RuntimeError("spawn has no live browser to save a session from")
+        return await lease.context.storage_state()
+
+    def preload_session(self, spawn_id: str, state: dict) -> None:
+        """Seed a spawn's stored session so its next lease starts logged in."""
+        self._save_storage(spawn_id, state)
+
     def _storage_path(self, spawn_id: str) -> Path:
         d = PROFILES / spawn_id
         d.mkdir(parents=True, exist_ok=True)

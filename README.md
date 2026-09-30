@@ -249,6 +249,22 @@ sites** — they don't run behavioral checks — and it's a reduction, not a clo
 Honest limit: this beats common checks, not top-tier systems (Cloudflare
 Turnstile, DataDome fully). For sites that actively fight bots, use their API.
 
+## Login vault
+
+Log in once, reuse the session. A spawn's cookies + localStorage can be saved
+under a name and preloaded into a fresh spawn, scoped per tenant.
+
+```
+POST /api/spawns/{id}/save-session   {"name": "acme-account"}   # after signing in
+GET  /api/vault                                                  # list saved sessions
+POST /api/spawns   {"session": "acme-account"}                   # start already logged in
+DELETE /api/vault/{name}
+```
+
+Cookies are credential-equivalent, so files are written `0600`, and setting
+`MICROOS_VAULT_KEY` encrypts them at rest (needs `cryptography`; MicroOS then
+refuses to store plaintext). Names are sanitised; entries never cross tenants.
+
 ## Access control
 
 Every request needs the token: `Authorization: Bearer …`, `?token=…`, or the

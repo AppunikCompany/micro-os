@@ -35,6 +35,7 @@ from mode import WorkerModeMiddleware, worker_mode  # noqa: E402
 import extract as extractor  # noqa: E402
 import fast_tier  # noqa: E402
 import humanize  # noqa: E402
+import vault  # noqa: E402
 import py_exec  # noqa: E402
 import semantic  # noqa: E402
 from browser_pool import BrowserPool  # noqa: E402
@@ -157,7 +158,14 @@ async def create_spawn(req: Request) -> dict:
     if count > 1:
         ids = reg.bulk_create(count, body.get("prefix", "box"))
         return {"ids": ids, "count": len(ids)}
-    return {"ids": [reg.create(body.get("name", ""))], "count": 1}
+    sid = reg.create(body.get("name", ""))
+    session = body.get("session")
+    if session:
+        state = vault.load(req.scope.get("microos_tenant", "default"), str(session))
+        if state is None:
+            raise HTTPException(404, f"no saved session '{session}'")
+        pool.preload_session(sid, state)
+    return {"ids": [sid], "count": 1}
 
 
 @app.delete("/api/spawns/{sid}")
@@ -522,6 +530,36 @@ async def handle_input(sid: str, page, msg: dict) -> None:
 
 
 # ---- health -----------------------------------------------------------
+@app.post("/api/spawns/{sid}/save-session")
+async def save_session(sid: str, req: Request) -> dict:
+    """Save this spawn's logged-in session to the vault under a name."""
+    if sid not in pool.active():
+        raise HTTPException(409, "no live browser for this spawn; open a page and sign in first")
+    body = await req.json()
+    name = str(body.get("name", "")).strip()
+    if not name:
+        raise HTTPException(400, "name required")
+    state = await pool.export_session(sid)
+    lease = pool._leases.get(sid)
+    url = lease.page.url if lease else ""
+    saved = vault.save(req.scope.get("microos_tenant", "default"), name, state, url)
+    reg.log(sid, "vault", f"saved session '{saved['name']}'")
+    return saved
+
+
+@app.get("/api/vault")
+async def vault_list(req: Request) -> dict:
+    return {"sessions": vault.listing(req.scope.get("microos_tenant", "default"))}
+
+
+@app.delete("/api/vault/{name}")
+async def vault_delete(name: str, req: Request) -> dict:
+    ok = vault.delete(req.scope.get("microos_tenant", "default"), name)
+    if not ok:
+        raise HTTPException(404, "no such saved session")
+    return {"ok": True}
+
+
 @app.get("/api/stats")
 async def stats() -> JSONResponse:
     rss = None
