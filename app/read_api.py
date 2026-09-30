@@ -15,6 +15,7 @@ from urllib.parse import urljoin
 from fastapi import APIRouter, HTTPException, Request
 
 import auth
+import extract as extractor
 import fast_tier
 
 router = APIRouter()
@@ -29,8 +30,9 @@ async def read(req: Request) -> dict:
     if not url.startswith(("http://", "https://")):
         raise HTTPException(400, "url must be an absolute http(s) URL")
     max_chars = max(500, min(int(body.get("max_chars", 8000)), 20000))
+    fmt = str(body.get("format", "elements")).lower()  # elements | markdown | json | text
 
-    res = await fast_tier.fetch(url)
+    res = await fast_tier.fetch(url, with_html=(fmt in ("markdown", "json", "text")))
     if res.get("blocked"):
         raise HTTPException(400, res.get("error", "Blocked target"))
 
@@ -48,6 +50,25 @@ async def read(req: Request) -> dict:
             break
 
     usable = res.get("verdict") == "T0_USABLE"
+
+    # Readable formats: clean article Markdown / structured JSON / plain text.
+    if fmt in ("markdown", "json", "text"):
+        if not usable:
+            return {"verdict": res.get("verdict"), "status": res.get("status"),
+                    "url": final_url, "error": res.get("error"),
+                    "note": "page needs a browser; no readable content", "ms": res.get("ms")}
+        doc = extractor.extract(res.get("html", ""), final_url)
+        base = {"verdict": res.get("verdict"), "status": res.get("status"), "url": final_url,
+                "title": doc["title"], "byline": doc["byline"], "ms": res.get("ms")}
+        if fmt == "text":
+            base["text"] = doc["text"][:max_chars]
+        elif fmt == "markdown":
+            base["markdown"] = doc["markdown"][:max_chars * 4]
+        else:  # json
+            base.update({"markdown": doc["markdown"][:max_chars * 4], "links": doc["links"],
+                         "word_count": doc["word_count"], "main_found": doc["main_found"]})
+        return base
+
     return {
         "verdict": res.get("verdict"),
         "status": res.get("status"),

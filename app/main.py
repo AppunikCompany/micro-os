@@ -32,6 +32,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import auth  # noqa: E402
 from mode import WorkerModeMiddleware, worker_mode  # noqa: E402
+import extract as extractor  # noqa: E402
 import fast_tier  # noqa: E402
 import py_exec  # noqa: E402
 import semantic  # noqa: E402
@@ -250,6 +251,39 @@ async def semantic_view(sid: str) -> dict:
     }
 
 
+
+
+@app.post("/api/spawns/{sid}/extract")
+async def extract_page(sid: str, req: Request) -> dict:
+    """Readable content of the current page as Markdown/JSON/text.
+
+    Uses the live rendered DOM if this spawn holds a browser, otherwise the
+    fast-tier HTML. Body: {"format": "markdown"|"json"|"text"}.
+    """
+    if not reg.get(sid):
+        raise HTTPException(404, "no such spawn")
+    body = await req.json() if await req.body() else {}
+    fmt = str(body.get("format", "markdown")).lower()
+    if sid in pool.active():
+        lease = await pool.lease(sid)
+        html = await lease.page.content()
+        url = lease.page.url
+    else:
+        row = reg.get(sid)
+        res = await fast_tier.fetch(row["url"], with_html=True)
+        if res.get("blocked"):
+            raise HTTPException(400, res.get("error", "Blocked target"))
+        if res.get("verdict") != "T0_USABLE":
+            raise HTTPException(409, "page needs a browser; open it with browser=true first")
+        html, url = res.get("html", ""), res["snapshot"]["url"]
+    doc = extractor.extract(html, url)
+    if fmt == "text":
+        return {"url": url, "title": doc["title"], "text": doc["text"]}
+    if fmt == "json":
+        return {"url": url, "title": doc["title"], "byline": doc["byline"],
+                "markdown": doc["markdown"], "links": doc["links"],
+                "word_count": doc["word_count"], "main_found": doc["main_found"]}
+    return {"url": url, "title": doc["title"], "markdown": doc["markdown"]}
 
 
 @app.post("/api/spawns/{sid}/act")

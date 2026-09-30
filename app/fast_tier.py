@@ -142,6 +142,7 @@ async def fetch(
     timeout: float = 15.0,
     transport: httpx.AsyncBaseTransport | None = None,
     resolve=None,
+    with_html: bool = False,
 ) -> dict:
     """Try the cheap path. Returns {verdict, snapshot, status, ms, bytes}.
 
@@ -197,7 +198,7 @@ async def fetch(
 
     html = content.decode(encoding, errors="replace")
     snap = _project(html, str(r.url))
-    return {
+    out = {
         "verdict": classify(snap, r.status_code, html),
         "snapshot": snap,
         "status": r.status_code,
@@ -205,3 +206,6 @@ async def fetch(
         "truncated": len(content) >= MAX_BODY_BYTES,
         "ms": int((time.perf_counter() - t0) * 1000),
     }
+    if with_html:
+        out["html"] = html
+    return out

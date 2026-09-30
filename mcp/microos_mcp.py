@@ -61,18 +61,21 @@ def _ensure_spawn(c: httpx.Client) -> str:
 
 # ---- tools ----------------------------------------------------------------
 def tool_read_page(url: str) -> str:
-    """Fast, browserless read -- best for docs, articles, most content sites."""
+    """Fast, browserless read as clean Markdown -- best for docs, articles, most content sites."""
     with _client() as c:
-        r = c.post("/api/read", json={"url": url})
+        r = c.post("/api/read", json={"url": url, "format": "json", "max_chars": 4000})
         if r.status_code == 400:
             return f"Blocked: {r.json().get('detail', 'private/invalid URL')}"
         r.raise_for_status()
         d = r.json()
-        if d["verdict"] != "T0_USABLE":
+        if d.get("verdict") != "T0_USABLE":
             return (f"{url} needs a real browser (it renders with JavaScript). "
-                    f"Use `open` instead.\nverdict: {d['verdict']}")
-        links = "\n".join(f"[{l['i']}] {l['label']} -> {l['href']}" for l in d.get("links", [])[:40])
-        return f"# {d['title']}\n{d['url']}\n\n{d['text'][:6000]}\n\n## Links\n{links}"
+                    f"Use `open` instead.")
+        links = "\n".join(f"[{l['i']}] {l['label']} -> {l['href']}" for l in d.get("links", [])[:30])
+        head = f"# {d.get('title','')}"
+        if d.get("byline"):
+            head += f"\n_by {d['byline']}_"
+        return f"{head}\n{d['url']}\n\n{d.get('markdown','')}\n\n## Links\n{links}"
 
 
 def tool_open(url: str) -> str:
