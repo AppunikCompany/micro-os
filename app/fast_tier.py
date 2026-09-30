@@ -29,7 +29,9 @@ HEADERS = {
     ),
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
-    "Accept-Encoding": "gzip, deflate, br",
+    # Only what httpx decodes without an extra lib; advertising br would
+    # yield undecodable bytes on brotli servers (e.g. example.com).
+    "Accept-Encoding": "gzip, deflate",
     "Upgrade-Insecure-Requests": "1",
 }
 
