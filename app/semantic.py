@@ -111,11 +111,26 @@ async def snapshot_settled(page, timeout: float = 6.0) -> dict:
     except Exception:  # noqa: BLE001 - chatty pages never go idle; poll anyway
         pass
 
-    snap = await snapshot(page)
+    async def _snap_safe():
+        # A click/submit can navigate while we evaluate, destroying the context
+        # mid-call. That's not a failure -- wait for the new document, then retry.
+        for _ in range(3):
+            try:
+                return await snapshot(page)
+            except Exception as e:  # noqa: BLE001
+                if "context was destroyed" not in str(e) and "navigation" not in str(e):
+                    raise
+                try:
+                    await page.wait_for_load_state("domcontentloaded", timeout=int(timeout * 1000))
+                except Exception:  # noqa: BLE001
+                    pass
+        return await snapshot(page)
+
+    snap = await _snap_safe()
     deadline = asyncio.get_running_loop().time() + timeout
     while not snap["elements"] and asyncio.get_running_loop().time() < deadline:
         await asyncio.sleep(0.4)
-        snap = await snapshot(page)
+        snap = await _snap_safe()
     return snap
 
 

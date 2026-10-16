@@ -34,6 +34,7 @@ import auth  # noqa: E402
 from mode import WorkerModeMiddleware, worker_mode  # noqa: E402
 import extract as extractor  # noqa: E402
 import fast_tier  # noqa: E402
+import flows  # noqa: E402
 import humanize  # noqa: E402
 import vault  # noqa: E402
 import py_exec  # noqa: E402
@@ -56,6 +57,8 @@ shared = SharedSpace(reg)
 # Last agent-readable snapshot per spawn, so /act can map an element ref to
 # its click coordinates without the caller tracking geometry.
 _last_snapshot: dict[str, dict] = {}
+# Spawns currently recording their ops into a replayable flow.
+_recorders: dict[str, flows.Recorder] = {}
 
 # Hot namespaces, LRU-evicted to SQLite. Cold spawns cost nothing in RAM.
 _ns_cache: OrderedDict[str, dict] = OrderedDict()
@@ -159,6 +162,8 @@ async def create_spawn(req: Request) -> dict:
         ids = reg.bulk_create(count, body.get("prefix", "box"))
         return {"ids": ids, "count": len(ids)}
     sid = reg.create(body.get("name", ""))
+    if body.get("record"):
+        _recorders[sid] = flows.Recorder()
     session = body.get("session")
     if session:
         state = vault.load(req.scope.get("microos_tenant", "default"), str(session))
@@ -235,6 +240,8 @@ async def goto(sid: str, req: Request) -> dict:
         reg.log(sid, "error", str(e)[:400])
         raise HTTPException(502, str(e)[:400]) from e
     _last_snapshot[sid] = res["snapshot"]
+    if sid in _recorders:
+        _recorders[sid].record("goto", url=url, browser=bool(body.get("browser")))
     res["text"] = semantic.render(res["snapshot"], with_text=False)
     return res
 
@@ -295,6 +302,32 @@ async def extract_page(sid: str, req: Request) -> dict:
     return {"url": url, "title": doc["title"], "markdown": doc["markdown"]}
 
 
+async def _apply_action(page, action: str, el: dict | None, text: str, key: str, dy: int, human: bool) -> None:
+    """The browser mechanics for one action, given an already-resolved element.
+    Shared by /act (element by ref) and flow replay (element by descriptor)."""
+    if action in ("click", "fill"):
+        if not el:
+            raise HTTPException(400, "target element not found on the page")
+        if human:
+            await humanize.human_click(page, el["x"], el["y"])
+        else:
+            await page.mouse.click(el["x"], el["y"])
+        if action == "fill":
+            await (humanize.human_type(page, text) if human else page.keyboard.type(text, delay=10))
+    elif action == "type":
+        await (humanize.human_type(page, text) if human else page.keyboard.type(text, delay=10))
+    elif action == "key":
+        await page.keyboard.press(key[:20])
+    elif action == "scroll":
+        await (humanize.human_scroll(page, dy) if human else page.mouse.wheel(0, dy))
+    elif action == "back":
+        await page.go_back(timeout=30000)
+    elif action == "reload":
+        await page.reload(timeout=30000)
+    else:
+        raise HTTPException(400, f"unknown action {action!r}")
+
+
 @app.post("/api/spawns/{sid}/act")
 async def act(sid: str, req: Request) -> dict:
     """One high-level browser action, then the updated page view back.
@@ -322,33 +355,28 @@ async def act(sid: str, req: Request) -> dict:
     # Not fast/random -- that reads as a bot. See humanize.py.
     human = bool(body.get("humanize"))
     page = lease.page
+    text = str(body.get("text", ""))[:2000]
+    key = str(body.get("key", "Enter"))
+    dy = int(body.get("dy", 600))
+    el = None
+    if action in ("click", "fill"):
+        ref = int(body.get("ref", -1))
+        el = next((e for e in _last_snapshot.get(sid, {}).get("elements", []) if e["i"] == ref), None)
+        if not el:
+            raise HTTPException(400, f"no element [{ref}] in the last read; read the page again")
     try:
-        if action in ("click", "fill"):
-            ref = int(body.get("ref", -1))
-            el = next((e for e in _last_snapshot.get(sid, {}).get("elements", []) if e["i"] == ref), None)
-            if not el:
-                raise HTTPException(400, f"no element [{ref}] in the last read; read the page again")
-            if human:
-                await humanize.human_click(page, el["x"], el["y"])
-            else:
-                await page.mouse.click(el["x"], el["y"])
-            if action == "fill":
-                text = str(body.get("text", ""))[:2000]
-                await (humanize.human_type(page, text) if human else page.keyboard.type(text, delay=10))
-        elif action == "type":
-            text = str(body.get("text", ""))[:2000]
-            await (humanize.human_type(page, text) if human else page.keyboard.type(text, delay=10))
-        elif action == "key":
-            await page.keyboard.press(str(body.get("key", "Enter"))[:20])
-        elif action == "scroll":
-            dy = int(body.get("dy", 600))
-            await (humanize.human_scroll(page, dy) if human else page.mouse.wheel(0, dy))
-        elif action == "back":
-            await page.go_back(timeout=30000)
-        elif action == "reload":
-            await page.reload(timeout=30000)
-        else:
-            raise HTTPException(400, f"unknown action {action!r}")
+        await _apply_action(page, action, el, text, key, dy, human)
+        if sid in _recorders:
+            step = {"op": "act", "action": action, "humanize": human}
+            if action in ("click", "fill"):
+                step["descriptor"] = flows.descriptor_of(el)
+            if action in ("fill", "type"):
+                step["text"] = text
+            if action == "key":
+                step["key"] = key
+            if action == "scroll":
+                step["dy"] = dy
+            _recorders[sid].record(**step)
         await page.wait_for_timeout(400)
         snap = await semantic.snapshot_settled(page)
         _last_snapshot[sid] = snap
@@ -558,6 +586,98 @@ async def vault_delete(name: str, req: Request) -> dict:
     if not ok:
         raise HTTPException(404, "no such saved session")
     return {"ok": True}
+
+
+@app.post("/api/spawns/{sid}/save-flow")
+async def save_flow(sid: str, req: Request) -> dict:
+    """Save this spawn's recorded steps as a replayable flow (spawn must have
+    been created with {"record": true})."""
+    rec = _recorders.get(sid)
+    if rec is None:
+        raise HTTPException(409, "this spawn isn't recording; create it with {\"record\": true}")
+    name = str((await req.json()).get("name", "")).strip()
+    if not name:
+        raise HTTPException(400, "name required")
+    return flows.save(req.scope.get("microos_tenant", "default"), name, rec.steps)
+
+
+@app.get("/api/flows")
+async def flows_list(req: Request) -> dict:
+    return {"flows": flows.listing(req.scope.get("microos_tenant", "default"))}
+
+
+@app.delete("/api/flows/{name}")
+async def flows_delete(name: str, req: Request) -> dict:
+    if not flows.delete(req.scope.get("microos_tenant", "default"), name):
+        raise HTTPException(404, "no such flow")
+    return {"ok": True}
+
+
+@app.post("/api/flows/{name}/run")
+async def flows_run(name: str, req: Request) -> dict:
+    """Replay a saved flow on a fresh browser, no LLM in the loop. Click/fill
+    steps re-find their element by descriptor, so small page drift is tolerated.
+    Returns a per-step trace and the final page view."""
+    tenant = req.scope.get("microos_tenant", "default")
+    flow = flows.load(tenant, name)
+    if not flow:
+        raise HTTPException(404, "no such flow")
+    body = await req.json() if await req.body() else {}
+    sid = reg.create(f"flow:{name}")
+    session = body.get("session")
+    if session:
+        state = vault.load(tenant, str(session))
+        if state is not None:
+            pool.preload_session(sid, state)
+    trace: list[dict] = []
+    try:
+        for i, step in enumerate(flow["steps"]):
+            op = step.get("op")
+            try:
+                if op == "goto":
+                    url = step["url"]
+                    # First goto can be overridden by the caller (run the same flow on another URL).
+                    if i == 0 and body.get("url"):
+                        url = str(body["url"])
+                    res = await route_goto(sid, url, bool(step.get("browser")))
+                    _last_snapshot[sid] = res["snapshot"]
+                    trace.append({"op": "goto", "url": res["snapshot"]["url"], "ok": True})
+                elif op == "act":
+                    if sid not in pool.active():
+                        raise HTTPException(409, "flow acts before opening a browser page")
+                    lease = await pool.lease(sid)
+                    action = step.get("action", "")
+                    el = None
+                    if action in ("click", "fill"):
+                        snap = await semantic.snapshot_settled(lease.page)
+                        _last_snapshot[sid] = snap
+                        el = flows.resolve(step.get("descriptor", {}), snap.get("elements", []))
+                        if not el:
+                            trace.append({"op": "act", "action": action, "ok": False,
+                                          "error": f"couldn't find {step.get('descriptor', {}).get('label','?')!r} on the page"})
+                            continue
+                    await _apply_action(lease.page, action, el, str(step.get("text", "")),
+                                        str(step.get("key", "Enter")), int(step.get("dy", 600)),
+                                        bool(step.get("humanize")))
+                    await lease.page.wait_for_timeout(400)
+                    trace.append({"op": "act", "action": action, "ok": True})
+                else:
+                    trace.append({"op": op, "ok": False, "error": "unknown step"})
+            except HTTPException as e:
+                trace.append({"op": op, "ok": False, "error": e.detail})
+                break
+        # Final page view.
+        final = ""
+        if sid in pool.active():
+            lease = await pool.lease(sid)
+            final = semantic.render(await semantic.snapshot_settled(lease.page))
+        return {"flow": name, "steps_run": len(trace),
+                "ok": all(t.get("ok") for t in trace), "trace": trace, "page": final}
+    finally:
+        await pool.release(sid)
+        reg.delete(sid)
+        _recorders.pop(sid, None)
+        _last_snapshot.pop(sid, None)
 
 
 @app.get("/api/stats")
