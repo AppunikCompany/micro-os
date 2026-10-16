@@ -41,6 +41,7 @@ import vault  # noqa: E402
 import profiles as profiles_mod  # noqa: E402
 import py_exec  # noqa: E402
 import semantic  # noqa: E402
+import takeover as takeover_mod  # noqa: E402
 import watches  # noqa: E402
 from browser_pool import BrowserPool  # noqa: E402
 from cdp_gateway import CdpGateway  # noqa: E402
@@ -58,6 +59,7 @@ gateway = CdpGateway(pool)
 shared = SharedSpace(reg)
 watcher = watches.Scheduler()
 quarantine = profiles_mod.Quarantine()
+takeover = takeover_mod.Takeover()
 
 # Last agent-readable snapshot per spawn, so /act can map an element ref to
 # its click coordinates without the caller tracking geometry.
@@ -201,6 +203,7 @@ async def create_spawn(req: Request) -> dict:
 
 @app.delete("/api/spawns/{sid}")
 async def delete_spawn(sid: str) -> dict:
+    takeover.discard(sid)
     await pool.release(sid)
     _ns_cache.pop(sid, None)
     reg.delete(sid)
@@ -211,6 +214,56 @@ async def delete_spawn(sid: str) -> dict:
 async def release_spawn(sid: str) -> dict:
     await pool.release(sid)
     return {"ok": True}
+
+
+# ---- human-in-the-loop takeover ---------------------------------------
+@app.post("/api/spawns/{sid}/pause")
+async def pause_spawn(sid: str, req: Request) -> dict:
+    """Hand a spawn to a human (CAPTCHA, OTP, a wall the agent can't pass).
+
+    Pins the lease so the pool won't evict it, optionally pings a webhook with
+    the live-view link, and -- when the caller asks to wait -- holds the request
+    open until a human resumes, so the agent's call returns only once the step
+    is done. The person drives the browser at the returned view_url."""
+    if not reg.get(sid):
+        raise HTTPException(404, "no such spawn")
+    body = await req.json() if await req.body() else {}
+    reason = str(body.get("reason", "manual step needed"))
+    webhook = str(body.get("webhook", ""))
+    view_url = f"/s/{sid}"
+    p = takeover.pause(sid, reason, view_url, webhook)
+    pool.pin(sid)  # don't evict a spawn a human is about to drive
+    reg.update(sid, status="paused")
+    reg.log(sid, "pause", f"handed to a human: {reason}")
+    delivered = None
+    if webhook:
+        delivered = await takeover_mod.notify(
+            webhook, {"event": "takeover", "sid": sid, "reason": reason, "view_url": view_url})
+    if bool(body.get("wait")):
+        timeout = float(body.get("timeout", 300))
+        resumed = await takeover.wait(sid, timeout)
+        return {**p.info(), "resumed": resumed, "webhook": delivered,
+                "timed_out": not resumed}
+    return {**p.info(), "webhook": delivered}
+
+
+@app.post("/api/spawns/{sid}/resume")
+async def resume_spawn(sid: str, req: Request) -> dict:
+    """A human (or a tool on their behalf) signals the manual step is done."""
+    body = await req.json() if await req.body() else {}
+    p = takeover.resume(sid, str(body.get("note", "")))
+    if not p:
+        raise HTTPException(409, "spawn is not paused")
+    pool.pin(sid, -1)
+    reg.update(sid, status="leased")
+    reg.log(sid, "resume", f"human resumed{(': ' + p.note) if p.note else ''}")
+    return p.info()
+
+
+@app.get("/api/takeovers")
+async def takeovers_list() -> dict:
+    """Spawns currently waiting on a human."""
+    return {"paused": takeover.listing()}
 
 
 @app.get("/api/spawns/{sid}/frame.jpg")
