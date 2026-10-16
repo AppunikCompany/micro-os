@@ -38,6 +38,7 @@ import extract as extractor  # noqa: E402
 import fast_tier  # noqa: E402
 import flows  # noqa: E402
 import humanize  # noqa: E402
+import mesh as mesh_mod  # noqa: E402
 import vault  # noqa: E402
 import profiles as profiles_mod  # noqa: E402
 import py_exec  # noqa: E402
@@ -62,6 +63,7 @@ shared = SharedSpace(reg)
 watcher = watches.Scheduler()
 quarantine = profiles_mod.Quarantine()
 takeover = takeover_mod.Takeover()
+mesh = mesh_mod.Mesh.from_env()
 
 # Last agent-readable snapshot per spawn, so /act can map an element ref to
 # its click coordinates without the caller tracking geometry.
@@ -91,6 +93,20 @@ def save_ns(sid: str) -> None:
         reg.update(sid, namespace=py_exec.dump_ns(_ns_cache[sid]))
 
 
+async def _mesh_refresh_loop() -> None:
+    """Keep each worker's free-slot count fresh so routing/autoscale see reality."""
+    interval = float(os.getenv("MICROOS_MESH_REFRESH_S", "10") or 10)
+    while True:
+        try:
+            await mesh.refresh()
+        except Exception as e:  # noqa: BLE001
+            print(f"[mesh] refresh failed: {e}")
+        try:
+            await asyncio.sleep(interval)
+        except asyncio.CancelledError:
+            break
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     auth.require_configured()
@@ -98,9 +114,14 @@ async def lifespan(app: FastAPI):
         print("[microos] MICROOS_MODE=worker: REPL, spawns and dashboard are disabled")
     await pool.start()
     gateway.start()
+    mesh_task = None
     if not worker_mode():
         watcher.start()
+        if mesh.enabled:
+            mesh_task = asyncio.get_running_loop().create_task(_mesh_refresh_loop())
     yield
+    if mesh_task:
+        mesh_task.cancel()
     await watcher.stop()
     await gateway.stop()
     for sid in list(_ns_cache):
@@ -987,6 +1008,35 @@ async def agent_run(req: Request) -> dict:
         _last_snapshot.pop(sid, None)
 
 
+@app.get("/api/mesh")
+async def mesh_stats() -> dict:
+    """Worker mesh view: per-node free slots and overall utilization."""
+    return mesh.stats()
+
+
+@app.get("/api/mesh/pick")
+async def mesh_pick() -> dict:
+    """Route the next lease to the least-loaded healthy worker.
+
+    Returns the worker's base URL to connect to directly (the coordinator routes,
+    it does not proxy browser traffic). 503 when the whole mesh is saturated."""
+    if not mesh.enabled:
+        raise HTTPException(409, "no mesh configured; set MICROOS_URLS")
+    w = mesh.pick()
+    if not w:
+        raise HTTPException(503, "all workers are saturated")
+    return {"url": w.url, "free": w.free, "slots": w.slots, "used": w.used}
+
+
+@app.post("/api/mesh/autoscale")
+async def mesh_autoscale() -> dict:
+    """Run one autoscale decision now via the configured provisioner."""
+    if not mesh.enabled:
+        raise HTTPException(409, "no mesh configured; set MICROOS_URLS")
+    await mesh.refresh()
+    return await mesh.autoscale()
+
+
 @app.get("/api/stats")
 async def stats() -> JSONResponse:
     rss = None
@@ -1005,6 +1055,7 @@ async def stats() -> JSONResponse:
             "ns_cached": len(_ns_cache),
             "cdp_leases": len(gateway.leases),
             "cache": cache.stats(),
+            "mesh": mesh.capacity() if mesh.enabled else {"enabled": False},
             "service_rss_mb": rss,
         }
     )
