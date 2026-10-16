@@ -31,6 +31,7 @@ from fastapi.staticfiles import StaticFiles
 sys.path.insert(0, str(Path(__file__).parent))
 
 import auth  # noqa: E402
+import cache  # noqa: E402
 from mode import WorkerModeMiddleware, worker_mode  # noqa: E402
 import extract as extractor  # noqa: E402
 import fast_tier  # noqa: E402
@@ -764,6 +765,14 @@ async def stats() -> JSONResponse:
             "pool": pool.stats(),
             "ns_cached": len(_ns_cache),
             "cdp_leases": len(gateway.leases),
+            "cache": cache.stats(),
             "service_rss_mb": rss,
         }
     )
+
+
+@app.post("/api/cache/clear")
+async def cache_clear() -> dict:
+    """Drop the shared content cache (e.g. to force-refresh after a known change)."""
+    cache.clear()
+    return {"ok": True, "cache": cache.stats()}

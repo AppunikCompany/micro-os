@@ -15,6 +15,7 @@ from urllib.parse import urljoin
 import httpx
 from selectolax.parser import HTMLParser
 
+import cache
 from netguard import BlockedTarget, assert_public_url, guard_enabled
 
 MAX_REDIRECTS = 5
@@ -145,16 +146,27 @@ async def fetch(
     transport: httpx.AsyncBaseTransport | None = None,
     resolve=None,
     with_html: bool = False,
+    use_cache: bool = True,
 ) -> dict:
     """Try the cheap path. Returns {verdict, snapshot, status, ms, bytes}.
 
     Redirects are followed by hand so every hop passes the public-internet
     guard -- httpx's automatic following would let a public URL bounce the
     request into the private network. `transport` / `resolve` are test seams.
+
+    Public (cookieless) fetches are served from and stored in a process-wide
+    content cache, so many spawns reading the same page pay for it once.
     """
     import time
 
     t0 = time.perf_counter()
+    # Cookie'd fetches are personalized -- never shared through the cache.
+    cacheable = use_cache and not cookies and transport is None
+    if cacheable:
+        hit = cache.get(url)
+        if hit is not None and (not with_html or "html" in hit):
+            hit["ms"] = 0
+            return hit
     guard = guard_enabled()
     guard_kwargs = {"resolve": resolve} if resolve else {}
     current = url
@@ -210,4 +222,6 @@ async def fetch(
     }
     if with_html:
         out["html"] = html
+    if cacheable:
+        cache.put(url, out)
     return out
