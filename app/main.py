@@ -30,6 +30,7 @@ from fastapi.staticfiles import StaticFiles
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+import agent as agent_mod  # noqa: E402
 import auth  # noqa: E402
 import cache  # noqa: E402
 from mode import WorkerModeMiddleware, worker_mode  # noqa: E402
@@ -896,6 +897,93 @@ async def flows_run(name: str, req: Request) -> dict:
         await pool.release(sid)
         reg.delete(sid)
         _recorders.pop(sid, None)
+        _last_snapshot.pop(sid, None)
+
+
+@app.post("/api/agent/run")
+async def agent_run(req: Request) -> dict:
+    """Drive the browser toward a goal with the pluggable decider.
+
+    Creates a spawn, then loops observe -> decide -> act until the decider says
+    done or the step budget runs out. Needs MICROOS_AGENT_URL (or an embedded
+    decider) configured."""
+    if not agent_mod.enabled():
+        raise HTTPException(409, "no decider configured; set MICROOS_AGENT_URL")
+    tenant = req.scope.get("microos_tenant", "default")
+    body = await req.json() if await req.body() else {}
+    goal = str(body.get("goal", "")).strip()
+    if not goal:
+        raise HTTPException(400, "give a 'goal'")
+    sid = reg.create("agent")
+    pid = body.get("profile")
+    if pid and profiles_mod.get(str(pid)):
+        pool.set_profile(sid, profiles_mod.get(str(pid)))
+    if body.get("session"):
+        st = vault.load(tenant, str(body["session"]))
+        if st is not None:
+            pool.preload_session(sid, st)
+
+    async def observe() -> dict:
+        if sid in pool.active():
+            lease = await pool.lease(sid)
+            snap = await semantic.snapshot_settled(lease.page)
+            _last_snapshot[sid] = snap
+            return {"url": snap["url"], "observation": semantic.render(snap)}
+        row = reg.get(sid)
+        url = row["url"] if row else ""
+        if url:
+            res = await fast_tier.fetch(url)
+            snap = res.get("snapshot")
+            if snap:
+                return {"url": snap.get("url", url), "observation": semantic.render(snap)}
+        return {"url": url, "observation": "(no page open yet -- goto a url first)"}
+
+    async def execute(action: dict) -> dict:
+        op = str(action.get("op", "")).lower()
+        try:
+            if op == "goto":
+                res = await route_goto(sid, str(action["url"]), bool(action.get("browser", True)))
+                _last_snapshot[sid] = res["snapshot"]
+                return {"ok": True, "summary": f"opened {res['snapshot']['url']}"}
+            if op == "act":
+                if sid not in pool.active():
+                    return {"ok": False, "summary": "no browser open yet; goto a url first"}
+                lease = await pool.lease(sid)
+                name = str(action.get("action", ""))
+                el = None
+                if name in ("click", "fill"):
+                    if action.get("vision"):
+                        el = await _vision_el(lease.page, str(action["vision"]))
+                    else:
+                        ref = int(action.get("ref", -1))
+                        el = next((e for e in _last_snapshot.get(sid, {}).get("elements", []) if e["i"] == ref), None)
+                        if not el:
+                            return {"ok": False, "summary": f"no element [{ref}] on the page; read again"}
+                await _apply_action(lease.page, name, el, str(action.get("text", "")),
+                                    str(action.get("key", "Enter")), int(action.get("dy", 600)),
+                                    bool(action.get("humanize")))
+                await lease.page.wait_for_timeout(300)
+                return {"ok": True, "summary": f"did {name} {action.get('vision') or action.get('ref') or action.get('key') or ''}".strip()}
+            return {"ok": False, "summary": f"unknown op {op!r}"}
+        except HTTPException as e:
+            return {"ok": False, "summary": str(e.detail)}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "summary": f"{type(e).__name__}: {e}"[:200]}
+
+    try:
+        if body.get("url"):
+            await route_goto(sid, str(body["url"]), True)
+        result = await agent_mod.run(goal, observe=observe, execute=execute,
+                                     max_steps=int(body.get("max_steps", 12)))
+        final = ""
+        if sid in pool.active():
+            lease = await pool.lease(sid)
+            final = semantic.render(await semantic.snapshot_settled(lease.page))
+        reg.log(sid, "agent", f"goal {goal!r} -> done={result['done']} steps={result['steps']}")
+        return {"sid": sid, "goal": goal, **result, "page": final}
+    finally:
+        await pool.release(sid)
+        reg.delete(sid)
         _last_snapshot.pop(sid, None)
 
 
