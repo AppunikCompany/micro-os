@@ -42,6 +42,7 @@ import profiles as profiles_mod  # noqa: E402
 import py_exec  # noqa: E402
 import semantic  # noqa: E402
 import takeover as takeover_mod  # noqa: E402
+import vision  # noqa: E402
 import watches  # noqa: E402
 from browser_pool import BrowserPool  # noqa: E402
 from cdp_gateway import CdpGateway  # noqa: E402
@@ -407,6 +408,36 @@ async def _apply_action(page, action: str, el: dict | None, text: str, key: str,
         raise HTTPException(400, f"unknown action {action!r}")
 
 
+async def _vision_el(page, instruction: str) -> dict:
+    """Locate a target by look and return a click-ready element dict.
+
+    Screenshots the page, asks the configured vision locator for the pixel, and
+    maps it back to an {x, y} the click path already understands."""
+    if not vision.enabled():
+        raise HTTPException(409, "vision is not configured; set MICROOS_VISION_URL to use vision fallback")
+    vp = page.viewport_size or {"width": 1280, "height": 800}
+    shot = await page.screenshot(type="png")
+    res = await vision.locate(shot, instruction, vp)
+    if not res.get("found"):
+        raise HTTPException(422, f"vision couldn't find {instruction!r}: {res.get('error', 'not found')}")
+    return {"i": -1, "x": res["x"], "y": res["y"], "role": "vision",
+            "label": instruction, "type": "", "id": "", "confidence": res.get("confidence", 0.0)}
+
+
+@app.post("/api/spawns/{sid}/locate")
+async def locate_el(sid: str, req: Request) -> dict:
+    """Where is this, by look? Returns pixel coords without clicking."""
+    if sid not in pool.active():
+        raise HTTPException(409, "no live browser for this spawn; goto a page with browser=true first")
+    lease = await pool.lease(sid)
+    body = await req.json() if await req.body() else {}
+    instruction = str(body.get("instruction") or body.get("vision") or "").strip()
+    if not instruction:
+        raise HTTPException(400, "give an 'instruction' describing what to find")
+    el = await _vision_el(lease.page, instruction)
+    return {"found": True, "x": el["x"], "y": el["y"], "confidence": el["confidence"]}
+
+
 @app.post("/api/spawns/{sid}/act")
 async def act(sid: str, req: Request) -> dict:
     """One high-level browser action, then the updated page view back.
@@ -438,17 +469,27 @@ async def act(sid: str, req: Request) -> dict:
     key = str(body.get("key", "Enter"))
     dy = int(body.get("dy", 600))
     el = None
+    vision_instruction = str(body.get("vision", "")).strip()
     if action in ("click", "fill"):
-        ref = int(body.get("ref", -1))
-        el = next((e for e in _last_snapshot.get(sid, {}).get("elements", []) if e["i"] == ref), None)
-        if not el:
-            raise HTTPException(400, f"no element [{ref}] in the last read; read the page again")
+        if vision_instruction and "ref" not in body:
+            # No DOM handle -- find the target by look instead.
+            el = await _vision_el(page, vision_instruction)
+        else:
+            ref = int(body.get("ref", -1))
+            el = next((e for e in _last_snapshot.get(sid, {}).get("elements", []) if e["i"] == ref), None)
+            if not el:
+                raise HTTPException(400, f"no element [{ref}] in the last read; read the page again")
     try:
         await _apply_action(page, action, el, text, key, dy, human)
         if sid in _recorders:
             step = {"op": "act", "action": action, "humanize": human}
             if action in ("click", "fill"):
-                step["descriptor"] = flows.descriptor_of(el)
+                # A vision click re-locates on replay (robust to layout change);
+                # a DOM click records its element descriptor.
+                if el.get("role") == "vision":
+                    step["vision"] = vision_instruction
+                else:
+                    step["descriptor"] = flows.descriptor_of(el)
             if action in ("fill", "type"):
                 step["text"] = text
             if action == "key":
@@ -823,13 +864,17 @@ async def flows_run(name: str, req: Request) -> dict:
                     action = step.get("action", "")
                     el = None
                     if action in ("click", "fill"):
-                        snap = await semantic.snapshot_settled(lease.page)
-                        _last_snapshot[sid] = snap
-                        el = flows.resolve(step.get("descriptor", {}), snap.get("elements", []))
-                        if not el:
-                            trace.append({"op": "act", "action": action, "ok": False,
-                                          "error": f"couldn't find {step.get('descriptor', {}).get('label','?')!r} on the page"})
-                            continue
+                        if step.get("vision"):
+                            # Vision steps re-locate by look each replay.
+                            el = await _vision_el(lease.page, str(step["vision"]))
+                        else:
+                            snap = await semantic.snapshot_settled(lease.page)
+                            _last_snapshot[sid] = snap
+                            el = flows.resolve(step.get("descriptor", {}), snap.get("elements", []))
+                            if not el:
+                                trace.append({"op": "act", "action": action, "ok": False,
+                                              "error": f"couldn't find {step.get('descriptor', {}).get('label','?')!r} on the page"})
+                                continue
                     await _apply_action(lease.page, action, el, str(step.get("text", "")),
                                         str(step.get("key", "Enter")), int(step.get("dy", 600)),
                                         bool(step.get("humanize")))
