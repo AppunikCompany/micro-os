@@ -44,6 +44,7 @@ import profiles as profiles_mod  # noqa: E402
 import py_exec  # noqa: E402
 import semantic  # noqa: E402
 import takeover as takeover_mod  # noqa: E402
+import usage  # noqa: E402
 import vision  # noqa: E402
 import watches  # noqa: E402
 from browser_pool import BrowserPool  # noqa: E402
@@ -344,6 +345,10 @@ async def goto(sid: str, req: Request) -> dict:
     _last_snapshot[sid] = res["snapshot"]
     if sid in _recorders:
         _recorders[sid].record("goto", url=url, browser=bool(body.get("browser")))
+    tenant = req.scope.get("microos_tenant", "default")
+    usage.record(tenant, "page_opens")
+    if res.get("tier") == "browser":
+        usage.record(tenant, "browser_opens")
     res["text"] = semantic.render(res["snapshot"], with_text=False)
     return res
 
@@ -524,6 +529,7 @@ async def act(sid: str, req: Request) -> dict:
         _last_snapshot[sid] = snap
         reg.update(sid, url=snap["url"], title=snap.get("title", ""))
         reg.log(sid, "act", f"{action} {body.get('ref', body.get('key', ''))}")
+        usage.record(req.scope.get("microos_tenant", "default"), "actions")
         return {"ok": True, "url": snap["url"], "text": semantic.render(snap)}
     except HTTPException:
         raise
@@ -1001,11 +1007,27 @@ async def agent_run(req: Request) -> dict:
             lease = await pool.lease(sid)
             final = semantic.render(await semantic.snapshot_settled(lease.page))
         reg.log(sid, "agent", f"goal {goal!r} -> done={result['done']} steps={result['steps']}")
+        usage.record(tenant, "agent_runs")
+        usage.record(tenant, "agent_steps", int(result.get("steps", 0)))
         return {"sid": sid, "goal": goal, **result, "page": final}
     finally:
         await pool.release(sid)
         reg.delete(sid)
         _last_snapshot.pop(sid, None)
+
+
+@app.get("/api/usage")
+async def usage_view(req: Request, month: str | None = None, all: bool = False) -> dict:
+    """Metered usage and an estimated cost. By default the caller's own tenant;
+    all=true returns every tenant with totals (operator view)."""
+    if all:
+        return usage.all_summary(month)
+    return usage.summary(req.scope.get("microos_tenant", "default"), month)
+
+
+@app.get("/dashboard", response_class=HTMLResponse)
+async def dashboard() -> str:
+    return (STATIC / "dashboard.html").read_text()
 
 
 @app.get("/api/mesh")

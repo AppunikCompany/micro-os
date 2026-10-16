@@ -1,0 +1,102 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MicroOS — control plane</title>
+<link rel="stylesheet" href="/static/base.css">
+<style>
+  main { padding: 16px; display: grid; gap: 14px;
+         grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); }
+  .panel { border: 1px solid #21262d; border-radius: 7px; background: #161b22; padding: 12px 14px; }
+  .panel h2 { font-size: 11px; color: #7d8590; margin: 0 0 8px; letter-spacing: .5px;
+              text-transform: uppercase; font-weight: 600; }
+  .big { font-size: 26px; font-weight: 600; color: #e6edf3; }
+  .sub { color: #7d8590; font-size: 11px; margin-top: 2px; }
+  .kv { display: flex; justify-content: space-between; padding: 2px 0; }
+  .kv span:last-child { color: #e6edf3; }
+  .bar { height: 6px; background: #0d1117; border-radius: 4px; overflow: hidden; margin-top: 8px; }
+  .bar > i { display: block; height: 100%; background: #238636; }
+  section { padding: 0 16px 24px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: right; padding: 6px 10px; border-bottom: 1px solid #21262d; }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: #7d8590; font-weight: 600; }
+  tfoot td { font-weight: 600; color: #e6edf3; border-top: 1px solid #30363d; }
+  .cost { color: #3fb950; }
+</style>
+
+<header>
+  <h1>MicroOS</h1>
+  <span class="stat">control plane</span>
+  <div class="spacer"></div>
+  <a href="/">spawns →</a>
+</header>
+
+<main id="cards"></main>
+
+<section>
+  <h2 style="font-size:12px;color:#7d8590;margin:0 0 10px;letter-spacing:.5px">USAGE THIS MONTH <span id="month"></span></h2>
+  <table id="usage">
+    <thead><tr><th>Tenant</th><th>Pages</th><th>Browser</th><th>Actions</th><th>Reads</th><th>Agent runs</th><th>Agent steps</th><th>Est. cost</th></tr></thead>
+    <tbody></tbody>
+    <tfoot></tfoot>
+  </table>
+  <p class="sub" id="ratecard" style="padding:10px 10px 0"></p>
+</section>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const n = (x) => (x ?? 0).toLocaleString();
+
+async function j(u){ const r = await fetch(u); if(!r.ok) throw new Error(u+' '+r.status); return r.json(); }
+
+function panel(title, big, sub, extra){
+  const d = document.createElement('div'); d.className = 'panel';
+  d.innerHTML = `<h2>${title}</h2><div class="big">${big}</div>`+
+    (sub?`<div class="sub">${sub}</div>`:'')+(extra||'');
+  return d;
+}
+
+async function load(){
+  let stats, usage;
+  try { [stats, usage] = await Promise.all([j('/api/stats'), j('/api/usage?all=true')]); }
+  catch(e){ document.body.insertAdjacentHTML('beforeend', `<p style="padding:16px;color:#f85149">${e.message}</p>`); return; }
+
+  const cards = $('#cards'); cards.innerHTML = '';
+  const p = stats.pool || {};
+  const util = p.max ? Math.round(100 * p.live / p.max) : 0;
+  cards.appendChild(panel('Spawns', n(stats.spawns), 'records in the registry'));
+  cards.appendChild(panel('Browsers', `${n(p.live)}/${n(p.max)}`,
+    `${n(p.internal)} internal · ${n(p.external)} external`,
+    `<div class="bar"><i style="width:${util}%"></i></div>`));
+  cards.appendChild(panel('Browser health', p.healthy ? 'up' : 'down',
+    `${p.driver||'?'} driver · ${n(p.restarts)} restarts`));
+  const c = stats.cache || {};
+  cards.appendChild(panel('Content cache', ((c.hit_rate||0)*100).toFixed(0)+'%',
+    `${n(c.hits)} hits · ${n(c.entries)} entries · ${(c.bytes/1048576||0).toFixed(1)} MB`));
+  const m = stats.mesh || {};
+  if (m.enabled)
+    cards.appendChild(panel('Worker mesh', `${n(m.free)} free`,
+      `${n(m.healthy)}/${n(m.workers)} healthy · ${Math.round((m.utilization||0)*100)}% used`));
+  if (stats.service_rss_mb != null)
+    cards.appendChild(panel('Service memory', n(stats.service_rss_mb)+' MB', 'RSS of the control plane'));
+  cards.appendChild(panel('CDP leases', n(stats.cdp_leases), 'browsers lent over the gateway'));
+
+  // usage table
+  $('#month').textContent = usage.month || '';
+  const tb = $('#usage tbody'); tb.innerHTML = '';
+  const cell = (c)=>`<td>${n(c.page_opens)}</td><td>${n(c.browser_opens)}</td><td>${n(c.actions)}</td>`+
+                    `<td>${n(c.reads)}</td><td>${n(c.agent_runs)}</td><td>${n(c.agent_steps)}</td>`;
+  for (const row of (usage.tenants||[])){
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td>${row.tenant}</td>${cell(row.counts)}<td class="cost">${row.estimated_cost.toFixed(4)}</td>`;
+    tb.appendChild(tr);
+  }
+  if (!(usage.tenants||[]).length) tb.innerHTML = '<tr><td colspan="8" style="color:#7d8590;text-align:center;padding:20px">no usage recorded yet</td></tr>';
+  const t = usage.totals || {counts:{}, estimated_cost:0};
+  $('#usage tfoot').innerHTML = `<tr><td>Total</td>${cell(t.counts)}<td class="cost">${(t.estimated_cost||0).toFixed(4)}</td></tr>`;
+  const rc = usage.rate_card || {};
+  $('#ratecard').textContent = 'Rate card: ' + Object.entries(rc).map(([k,v])=>`${k} ${v}`).join(' · ');
+}
+load();
+setInterval(load, 5000);
+</script>

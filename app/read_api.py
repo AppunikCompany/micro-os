@@ -17,6 +17,7 @@ from fastapi import APIRouter, HTTPException, Request
 import auth
 import extract as extractor
 import fast_tier
+import usage
 
 router = APIRouter()
 
@@ -25,6 +26,7 @@ router = APIRouter()
 async def read(req: Request) -> dict:
     if not auth.token_enabled():
         raise HTTPException(503, "Read API disabled: set MICROOS_TOKEN")
+    usage.record(req.scope.get("microos_tenant", "default"), "reads")
     body = await req.json() if await req.body() else {}
     url = str(body.get("url", "")).strip()
     if not url.startswith(("http://", "https://")):
