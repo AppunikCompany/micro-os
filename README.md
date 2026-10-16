@@ -265,6 +265,58 @@ Cookies are credential-equivalent, so files are written `0600`, and setting
 `MICROOS_VAULT_KEY` encrypts them at rest (needs `cryptography`; MicroOS then
 refuses to store plaintext). Names are sanitised; entries never cross tenants.
 
+## Automation toolkit
+
+Capabilities layered on the spawn + fast-tier + browser-pool core. Each is
+opt-in and leans on the same primitives; the pluggable ones hold no API keys —
+MicroOS POSTs to an endpoint you configure and speaks a small JSON contract.
+
+**Record & replay.** Open a spawn with `{"record": true}`, drive it, then
+`POST /api/spawns/{id}/save-flow {"name": …}`. `POST /api/flows/{name}/run`
+replays it on a fresh spawn, re-finding each element by a stable descriptor
+(role+label, then href/name, then label-contains) so flows survive layout drift.
+Accepts a `url` override and a `session` to replay logged in.
+
+**State forking.** `POST /api/vault/{name}/fork {"count": N}` fans one saved
+login into N spawns, each with its own copy of the session — log in once, then
+diverge in parallel. `POST /api/spawns` also takes `session` on the bulk path.
+
+**Change monitoring.** `POST /api/watches {url, interval_s, webhook}` polls a
+page on the fast tier, diffs the extracted text, and POSTs a unified diff to the
+webhook when it changes. Pages that need a browser are reported as unwatchable
+rather than diffed as noise.
+
+**Shared content cache.** Cookieless fast-tier fetches are served from a
+process-wide content-addressed cache, so many spawns reading the same page pay
+once (identical bodies dedupe to one blob). Tunable with `MICROOS_CACHE*`;
+`POST /api/cache/clear` forces a refresh.
+
+**Coherent identity profiles.** `{"profile": "us-desktop-chrome"}` gives a spawn
+a UA/locale/timezone/viewport/WebGL fingerprint that all agree, plus a geo for
+matching a proxy exit. `GET /api/profiles`, and `POST /api/profiles/{id}/blocked`
+quarantines a burned identity so `/api/profiles/pick` hands out a fresh one.
+
+**Human-in-the-loop takeover.** `POST /api/spawns/{id}/pause` pins the spawn and
+(with `{"wait": true}`) holds the call open until a human clears a CAPTCHA/OTP in
+the live view (`/s/{id}`) and hits `POST /api/spawns/{id}/resume`.
+
+**Vision fallback.** When the DOM can't name a target,
+`{"action": "click", "vision": "the blue Submit button"}` screenshots the page,
+asks the locator at `MICROOS_VISION_URL` for a pixel, and clicks it.
+`POST /api/spawns/{id}/locate` returns coords without clicking.
+
+**Autonomous agent loop.** `POST /api/agent/run {goal}` loops observe → decide →
+act, asking the decider at `MICROOS_AGENT_URL` for each next action, until done
+or a step budget runs out (with a stuck-detector).
+
+**Worker mesh + autoscale.** Set `MICROOS_URLS` to front several worker boxes;
+`GET /api/mesh/pick` routes the next lease to the least-loaded healthy one (it
+routes, it doesn't proxy). `POST /api/mesh/autoscale` asks the provisioner at
+`MICROOS_PROVISION_URL` to grow/shrink the set.
+
+**Control plane.** `/dashboard` shows pool, cache, mesh and per-tenant usage;
+`GET /api/usage` meters billable events per tenant against a rate card.
+
 ## Access control
 
 Every request needs the token: `Authorization: Bearer …`, `?token=…`, or the
@@ -315,10 +367,12 @@ It prints per-context RAM and how many contexts fit in 2/4/8 GB. Set
 ## Tests
 
 ```bash
-for t in netguard egress_proxy auth mode pool_recovery direct_chromium; do .venv/bin/python app/test_$t.py || break; done
+for t in app/test_*.py; do .venv/bin/python "$t" || break; done
 ```
 
-`test_egress_proxy` and `test_pool_recovery` drive a real Chromium.
+`test_egress_proxy` and `test_pool_recovery` drive a real Chromium; the rest are
+fast and hermetic (the toolkit suites — `flows`, `fork`, `watches`, `cache`,
+`profiles`, `takeover`, `vision`, `agent`, `mesh`, `usage` — stub the network).
 
 ## Configuration
 
@@ -340,9 +394,13 @@ for t in netguard egress_proxy auth mode pool_recovery direct_chromium; do .venv
 | `MICROOS_READ_MAX_BYTES` | 5242880 | most bytes one browserless read downloads |
 | `MICROOS_PROXIES` | — | datacenter proxies to rotate through, per lease |
 | `MICROOS_PROXY_COOLDOWN_S` | 120 | quarantine a failing proxy this many seconds |
-
-## Not built yet
-
-An agent loop — an LLM with browse/click/type/read tools driving a spawn
-autonomously while you watch the grid. Everything it needs is in place:
-`semantic.render()` is the observation, `handle_input()` is the action space.
+| `MICROOS_CACHE` | on | shared content cache for cookieless fast-tier reads |
+| `MICROOS_CACHE_TTL` | 60 | seconds a cached page stays fresh |
+| `MICROOS_CACHE_ENTRIES` / `MICROOS_CACHE_BYTES` | 500 / 64 MB | cache size caps |
+| `MICROOS_WATCH_MIN_INTERVAL` | 30 | floor on a watch's poll interval, seconds |
+| `MICROOS_IDENTITY_COOLDOWN_S` | 900 | how long a blocked identity profile is quarantined |
+| `MICROOS_VISION_URL` | — | locator endpoint for vision fallback (`{found,x,y}`) |
+| `MICROOS_AGENT_URL` | — | decider endpoint for the autonomous agent loop |
+| `MICROOS_URLS` | — | worker base URLs the coordinator routes across |
+| `MICROOS_PROVISION_URL` | — | autoscale provisioner the mesh calls to grow/shrink |
+| `MICROOS_RATE_*` | see `usage.py` | per-event prices for the usage/billing estimate |
