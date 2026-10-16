@@ -19,7 +19,7 @@ from __future__ import annotations
 import re
 from urllib.parse import urljoin
 
-from selectolax.parser import HTMLParser, Node
+from selectolax.lexbor import LexborHTMLParser, LexborNode
 
 _STRIP = ("script", "style", "noscript", "template", "svg", "iframe", "form",
           "nav", "aside", "header", "footer")
@@ -29,22 +29,26 @@ _BLOCK = {"p", "div", "section", "article", "main", "li", "blockquote", "pre",
           "h1", "h2", "h3", "h4", "h5", "h6", "figure", "table"}
 
 
-def _clean(tree: HTMLParser) -> None:
+def _clean(tree: LexborHTMLParser) -> None:
     for tag in _STRIP:
         for n in tree.css(tag):
             n.decompose()
-    # Drop obvious boilerplate containers by id/class.
+    # Drop obvious boilerplate containers by id/class. Skip structural roots:
+    # lexbor refuses to decompose <html>, and wiping <html>/<body> would gut the
+    # whole document anyway (e.g. Wikipedia's <html class="...-header...">).
     for n in tree.css("[class], [id]"):
+        if n.tag in ("html", "body", "h1", "h2", "h3"):
+            continue
         ident = f"{n.attributes.get('class', '')} {n.attributes.get('id', '')}"
-        if _BOILERPLATE_RE.search(ident) and n.tag not in ("h1", "h2", "h3"):
+        if _BOILERPLATE_RE.search(ident):
             n.decompose()
 
 
-def _text_len(node: Node) -> int:
+def _text_len(node: LexborNode) -> int:
     return len((node.text() or "").strip())
 
 
-def _score(node: Node) -> float:
+def _score(node: LexborNode) -> float:
     """Text density: characters of text, penalised by how many links it is."""
     text = (node.text() or "").strip()
     if len(text) < 140:
@@ -55,7 +59,7 @@ def _score(node: Node) -> float:
     return len(text) * (1 - min(link_ratio, 0.9)) + p_count * 25
 
 
-def _pick_main(tree: HTMLParser) -> tuple[Node, bool]:
+def _pick_main(tree: LexborHTMLParser) -> tuple[LexborNode, bool]:
     for sel in ("article", "main", "[role=main]"):
         found = tree.css_first(sel)
         if found and _text_len(found) > 200:
@@ -69,7 +73,7 @@ def _pick_main(tree: HTMLParser) -> tuple[Node, bool]:
     return (best, True) if best_score > 400 else (body, False)
 
 
-def _inline_md(node: Node, base_url: str) -> str:
+def _inline_md(node: LexborNode, base_url: str) -> str:
     parts: list[str] = []
     for child in node.iter(include_text=True):
         tag = child.tag
@@ -97,7 +101,7 @@ def _inline_md(node: Node, base_url: str) -> str:
     return "".join(parts)
 
 
-def _table_md(node: Node) -> str:
+def _table_md(node: LexborNode) -> str:
     rows = []
     for tr in node.css("tr"):
         cells = [re.sub(r"\s+", " ", (c.text() or "").strip()) for c in tr.css("th, td")]
@@ -112,11 +116,11 @@ def _table_md(node: Node) -> str:
     return "\n".join(out)
 
 
-def _to_markdown(node: Node, base_url: str) -> str:
+def _to_markdown(node: LexborNode, base_url: str) -> str:
     blocks: list[str] = []
     seen_text: set[str] = set()
 
-    def walk(n: Node) -> None:
+    def walk(n: LexborNode) -> None:
         tag = n.tag
         if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
             level = int(tag[1])
@@ -164,7 +168,7 @@ def _to_markdown(node: Node, base_url: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", md).strip()
 
 
-def _meta(tree: HTMLParser, name: str) -> str:
+def _meta(tree: LexborHTMLParser, name: str) -> str:
     for sel in (f'meta[property="{name}"]', f'meta[name="{name}"]'):
         n = tree.css_first(sel)
         if n and n.attributes.get("content"):
@@ -173,7 +177,7 @@ def _meta(tree: HTMLParser, name: str) -> str:
 
 
 def extract(html: str, base_url: str = "") -> dict:
-    tree = HTMLParser(html or "")
+    tree = LexborHTMLParser(html or "")
     title_node = tree.css_first("title")
     title = _meta(tree, "og:title") or (title_node.text().strip() if title_node else "")
     byline = _meta(tree, "author") or _meta(tree, "article:author")
