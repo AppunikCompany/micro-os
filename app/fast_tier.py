@@ -13,7 +13,7 @@ import re
 from urllib.parse import urljoin
 
 import httpx
-from selectolax.parser import HTMLParser
+from selectolax.lexbor import LexborHTMLParser
 
 import cache
 from netguard import BlockedTarget, assert_public_url, guard_enabled
@@ -53,7 +53,7 @@ SPA_ROOT_RE = re.compile(
 def _project(html: str, url: str) -> dict:
     """Same shape semantic.snapshot() returns, so callers cannot tell which
     engine served them."""
-    tree = HTMLParser(html)
+    tree = LexborHTMLParser(html)
     title = tree.css_first("title")
     title = title.text(strip=True) if title else ""
     script_bytes = sum(len(n.html or "") for n in tree.css("script"))
