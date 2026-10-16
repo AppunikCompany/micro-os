@@ -39,6 +39,7 @@ import humanize  # noqa: E402
 import vault  # noqa: E402
 import py_exec  # noqa: E402
 import semantic  # noqa: E402
+import watches  # noqa: E402
 from browser_pool import BrowserPool  # noqa: E402
 from cdp_gateway import CdpGateway  # noqa: E402
 from read_api import router as read_router  # noqa: E402
@@ -53,6 +54,7 @@ reg = Registry()
 pool = BrowserPool(reg, max_contexts=MAX_CONTEXTS)
 gateway = CdpGateway(pool)
 shared = SharedSpace(reg)
+watcher = watches.Scheduler()
 
 # Last agent-readable snapshot per spawn, so /act can map an element ref to
 # its click coordinates without the caller tracking geometry.
@@ -89,7 +91,10 @@ async def lifespan(app: FastAPI):
         print("[microos] MICROOS_MODE=worker: REPL, spawns and dashboard are disabled")
     await pool.start()
     gateway.start()
+    if not worker_mode():
+        watcher.start()
     yield
+    await watcher.stop()
     await gateway.stop()
     for sid in list(_ns_cache):
         save_ns(sid)
@@ -592,6 +597,41 @@ async def vault_delete(name: str, req: Request) -> dict:
     ok = vault.delete(req.scope.get("microos_tenant", "default"), name)
     if not ok:
         raise HTTPException(404, "no such saved session")
+    return {"ok": True}
+
+
+@app.post("/api/watches")
+async def watch_create(req: Request) -> dict:
+    """Watch a URL for changes. The scheduler re-fetches it every interval_s,
+    diffs the extracted text, and POSTs changes to `webhook` if set."""
+    tenant = req.scope.get("microos_tenant", "default")
+    body = await req.json() if await req.body() else {}
+    url = str(body.get("url", "")).strip()
+    if not url.startswith(("http://", "https://")):
+        raise HTTPException(400, "url must be an absolute http(s) URL")
+    return watches.create(tenant, url, float(body.get("interval_s", 300)),
+                          str(body.get("webhook", "")), str(body.get("mode", "markdown")))
+
+
+@app.get("/api/watches")
+async def watch_list(req: Request) -> dict:
+    return {"watches": watches.listing(req.scope.get("microos_tenant", "default"))}
+
+
+@app.post("/api/watches/{wid}/check")
+async def watch_check(wid: str, req: Request) -> dict:
+    """Run a watch's check right now (useful for testing a webhook)."""
+    tenant = req.scope.get("microos_tenant", "default")
+    w = watches.load(tenant, wid)
+    if not w:
+        raise HTTPException(404, "no such watch")
+    return await watches.check(tenant, w)
+
+
+@app.delete("/api/watches/{wid}")
+async def watch_delete(wid: str, req: Request) -> dict:
+    if not watches.delete(req.scope.get("microos_tenant", "default"), wid):
+        raise HTTPException(404, "no such watch")
     return {"ok": True}
 
 
