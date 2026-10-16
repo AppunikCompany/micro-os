@@ -64,6 +64,8 @@ class BrowserPool:
         self._browser: Browser | None = None
         self._leases: dict[str, Lease] = {}
         self._external: set[str] = set()
+        # spawn_id -> identity profile dict (profiles.py). Applied at lease time.
+        self._spawn_profiles: dict[str, dict] = {}
         self._lock = asyncio.Lock()
         self._freed = asyncio.Condition(self._lock)
         self.egress: EgressProxy | None = None
@@ -202,13 +204,25 @@ class BrowserPool:
                         f"all {self.max} browser slots are busy; try again shortly"
                     )
 
-            ctx = await self._browser.new_context(
-                viewport=VIEWPORT,
-                user_agent=stealth_mod.DEFAULT_UA if stealth_mod.stealth_enabled() else UA,
-                storage_state=self._storage_for(spawn_id),
-            )
-            if stealth_mod.stealth_enabled():
-                await ctx.add_init_script(stealth_mod.STEALTH_JS)
+            profile = self._spawn_profiles.get(spawn_id)
+            if profile:
+                import profiles as profiles_mod  # noqa: PLC0415
+
+                ctx = await self._browser.new_context(
+                    storage_state=self._storage_for(spawn_id),
+                    **profiles_mod.context_kwargs(profile),
+                )
+                # The profile's init script sets a fingerprint that agrees with
+                # its UA/locale/timezone, so stealth patches don't contradict it.
+                await ctx.add_init_script(profiles_mod.init_js(profile))
+            else:
+                ctx = await self._browser.new_context(
+                    viewport=VIEWPORT,
+                    user_agent=stealth_mod.DEFAULT_UA if stealth_mod.stealth_enabled() else UA,
+                    storage_state=self._storage_for(spawn_id),
+                )
+                if stealth_mod.stealth_enabled():
+                    await ctx.add_init_script(stealth_mod.STEALTH_JS)
             if cursor_enabled():
                 await ctx.add_init_script(CURSOR_JS)
             page = await ctx.new_page()
@@ -318,6 +332,13 @@ class BrowserPool:
     def preload_session(self, spawn_id: str, state: dict) -> None:
         """Seed a spawn's stored session so its next lease starts logged in."""
         self._save_storage(spawn_id, state)
+
+    def set_profile(self, spawn_id: str, profile: dict | None) -> None:
+        """Assign a coherent identity profile to apply at the spawn's next lease."""
+        if profile is None:
+            self._spawn_profiles.pop(spawn_id, None)
+        else:
+            self._spawn_profiles[spawn_id] = profile
 
     def _storage_path(self, spawn_id: str) -> Path:
         d = PROFILES / spawn_id

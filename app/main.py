@@ -38,6 +38,7 @@ import fast_tier  # noqa: E402
 import flows  # noqa: E402
 import humanize  # noqa: E402
 import vault  # noqa: E402
+import profiles as profiles_mod  # noqa: E402
 import py_exec  # noqa: E402
 import semantic  # noqa: E402
 import watches  # noqa: E402
@@ -56,6 +57,7 @@ pool = BrowserPool(reg, max_contexts=MAX_CONTEXTS)
 gateway = CdpGateway(pool)
 shared = SharedSpace(reg)
 watcher = watches.Scheduler()
+quarantine = profiles_mod.Quarantine()
 
 # Last agent-readable snapshot per spawn, so /act can map an element ref to
 # its click coordinates without the caller tracking geometry.
@@ -172,17 +174,28 @@ async def create_spawn(req: Request) -> dict:
         state = vault.load(tenant, str(session))
         if state is None:
             raise HTTPException(404, f"no saved session '{session}'")
+    # A coherent identity profile (UA/locale/timezone/fingerprint that agree).
+    profile = None
+    pid = body.get("profile")
+    if pid:
+        profile = profiles_mod.get(str(pid))
+        if profile is None:
+            raise HTTPException(404, f"no such profile '{pid}'")
     if count > 1:
         ids = reg.bulk_create(count, body.get("prefix", "box"))
-        if state is not None:
-            for sid in ids:
+        for sid in ids:
+            if state is not None:
                 pool.preload_session(sid, state)
+            if profile is not None:
+                pool.set_profile(sid, profile)
         return {"ids": ids, "count": len(ids)}
     sid = reg.create(body.get("name", ""))
     if body.get("record"):
         _recorders[sid] = flows.Recorder()
     if state is not None:
         pool.preload_session(sid, state)
+    if profile is not None:
+        pool.set_profile(sid, profile)
     return {"ids": [sid], "count": 1}
 
 
@@ -599,6 +612,46 @@ async def vault_delete(name: str, req: Request) -> dict:
     if not ok:
         raise HTTPException(404, "no such saved session")
     return {"ok": True}
+
+
+@app.get("/api/profiles")
+async def profiles_list() -> dict:
+    """Coherent identity profiles. Each names the proxy label it should exit
+    through (its geo) when a matching proxy is configured, and whether it's
+    currently quarantined after being blocked."""
+    proxy_stats = gateway.proxies.stats() if getattr(gateway, "proxies", None) else {"proxies": []}
+    out = []
+    for pid in profiles_mod.ids():
+        p = profiles_mod.get(pid)
+        out.append({
+            "id": pid,
+            "geo": p["geo"],
+            "ua": p["ua"],
+            "locale": p["locale"],
+            "timezone": p["timezone"],
+            "suggested_proxy_label": profiles_mod.match_proxy_label(p, proxy_stats),
+            "available": quarantine.available(pid),
+        })
+    return {"profiles": out, "quarantine": quarantine.stats()}
+
+
+@app.post("/api/profiles/{pid}/blocked")
+async def profile_blocked(pid: str) -> dict:
+    """Report that an identity was blocked, so it's quarantined for a cooldown
+    and the next spawn reaches for a fresh one."""
+    if profiles_mod.get(pid) is None:
+        raise HTTPException(404, "no such profile")
+    quarantine.report_blocked(pid)
+    return {"ok": True, "quarantine": quarantine.stats()}
+
+
+@app.get("/api/profiles/pick")
+async def profile_pick(geo: str | None = None) -> dict:
+    """Pick an available (non-quarantined) identity, preferring a geo."""
+    pid = quarantine.pick(geo)
+    if pid is None:
+        raise HTTPException(409, "all identities are quarantined; try again later")
+    return {"id": pid, **{k: v for k, v in profiles_mod.get(pid).items() if k != "id"}}
 
 
 @app.post("/api/watches")
