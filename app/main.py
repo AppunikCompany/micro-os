@@ -158,17 +158,24 @@ async def list_spawns() -> dict:
 async def create_spawn(req: Request) -> dict:
     body = await req.json() if await req.body() else {}
     count = int(body.get("count", 1))
+    tenant = req.scope.get("microos_tenant", "default")
+    session = body.get("session")
+    # Fork one logged-in identity into every spawn: log in once, fan out.
+    state = None
+    if session:
+        state = vault.load(tenant, str(session))
+        if state is None:
+            raise HTTPException(404, f"no saved session '{session}'")
     if count > 1:
         ids = reg.bulk_create(count, body.get("prefix", "box"))
+        if state is not None:
+            for sid in ids:
+                pool.preload_session(sid, state)
         return {"ids": ids, "count": len(ids)}
     sid = reg.create(body.get("name", ""))
     if body.get("record"):
         _recorders[sid] = flows.Recorder()
-    session = body.get("session")
-    if session:
-        state = vault.load(req.scope.get("microos_tenant", "default"), str(session))
-        if state is None:
-            raise HTTPException(404, f"no saved session '{session}'")
+    if state is not None:
         pool.preload_session(sid, state)
     return {"ids": [sid], "count": 1}
 
@@ -586,6 +593,26 @@ async def vault_delete(name: str, req: Request) -> dict:
     if not ok:
         raise HTTPException(404, "no such saved session")
     return {"ok": True}
+
+
+@app.post("/api/vault/{name}/fork")
+async def vault_fork(name: str, req: Request) -> dict:
+    """Fan a saved login out into N fresh spawns, each starting logged in.
+
+    Log in once, save the session, then fork it: every spawn gets its own copy
+    of the storage_state, so they diverge independently from the same identity.
+    """
+    tenant = req.scope.get("microos_tenant", "default")
+    state = vault.load(tenant, name)
+    if state is None:
+        raise HTTPException(404, "no such saved session")
+    body = await req.json() if await req.body() else {}
+    count = max(1, min(int(body.get("count", 1)), 200))
+    prefix = str(body.get("prefix") or name)
+    ids = reg.bulk_create(count, prefix) if count > 1 else [reg.create(prefix)]
+    for sid in ids:
+        pool.preload_session(sid, state)
+    return {"ids": ids, "count": len(ids), "session": vault._safe(name)}
 
 
 @app.post("/api/spawns/{sid}/save-flow")
