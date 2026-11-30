@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MicroOS — a shared browser pool for agents</title>
+<meta name="description" content="Many agent-controlled browser boxes on one small Linux server. Real Chromium where a site demands it, a cheap HTTP+parse tier where it doesn't. Open source.">
+<meta property="og:title" content="MicroOS — a shared browser pool for agents">
+<meta property="og:description" content="Many agent-controlled browser boxes on one small Linux server. Lend slots to your apps over CDP.">
+<meta property="og:type" content="website">
+<style>
+:root{
+  --bg:#fafaf7; --surface:#fff; --ink:#16181d; --muted:#5b6070; --line:#e4e4de;
+  --accent:#1f5eff; --accent-ink:#fff; --code-bg:#14161c; --code-ink:#e6e8ee; --code-dim:#8a90a2;
+  --ok:#157a4a; --warn:#a15c00;
+}
+@media (prefers-color-scheme:dark){
+  :root{--bg:#0f1115; --surface:#161a21; --ink:#eceef3; --muted:#9aa1b2; --line:#272c36;
+    --accent:#6c93ff; --accent-ink:#0b1020; --code-bg:#0a0c10; --ok:#4cc58a; --warn:#e0a347}
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;-webkit-font-smoothing:antialiased}
+a{color:var(--accent);text-underline-offset:3px}
+code,pre{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.wrap{max-width:1040px;margin:0 auto;padding:0 24px}
+nav{display:flex;align-items:center;justify-content:space-between;padding:20px 0}
+.logo{font-weight:700;letter-spacing:-.02em;font-size:18px;color:var(--ink);text-decoration:none}
+.logo span{color:var(--accent)}
+nav .links{display:flex;gap:22px;font-size:14px}
+nav .links a{color:var(--muted);text-decoration:none}
+nav .links a:hover{color:var(--ink)}
+.hero{padding:64px 0 56px}
+.eyebrow{font-size:13px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--accent)}
+h1{font-size:clamp(34px,5.4vw,58px);line-height:1.06;letter-spacing:-.035em;margin:14px 0 20px;max-width:16em}
+.lede{font-size:clamp(17px,2vw,20px);color:var(--muted);max-width:40em;margin:0 0 30px}
+.cta{display:flex;flex-wrap:wrap;gap:12px}
+.btn{display:inline-block;padding:11px 20px;border-radius:9px;font-weight:600;font-size:15px;text-decoration:none;border:1px solid var(--line);color:var(--ink);background:var(--surface)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
+.btn:hover{filter:brightness(.96)}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:1px;background:var(--line);border:1px solid var(--line);border-radius:12px;overflow:hidden;margin:44px 0 0}
+.stat{background:var(--surface);padding:20px 22px}
+.stat b{display:block;font-size:26px;letter-spacing:-.02em}
+.stat span{font-size:13.5px;color:var(--muted)}
+section{padding:56px 0;border-top:1px solid var(--line)}
+h2{font-size:clamp(26px,3.4vw,34px);letter-spacing:-.025em;line-height:1.15;margin:0 0 12px}
+.sub{color:var(--muted);max-width:42em;margin:0 0 32px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:16px}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:22px}
+.card h3{margin:0 0 6px;font-size:17px;letter-spacing:-.01em}
+.card p{margin:0;color:var(--muted);font-size:15px}
+.tier{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+.tier .card .tag{font:600 12px ui-monospace,Menlo,monospace;color:var(--accent);margin-bottom:8px;display:block}
+pre{background:var(--code-bg);color:var(--code-ink);border-radius:12px;padding:20px 22px;overflow:auto;font-size:13.5px;line-height:1.65;margin:0}
+pre .c{color:var(--code-dim)}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:28px;align-items:start}
+ul.ticks{list-style:none;padding:0;margin:0}
+ul.ticks li{padding:7px 0 7px 26px;position:relative;color:var(--ink)}
+ul.ticks li::before{content:"";position:absolute;left:2px;top:15px;width:10px;height:6px;border-left:2px solid var(--ok);border-bottom:2px solid var(--ok);transform:rotate(-45deg)}
+.note{border:1px solid var(--line);border-left:3px solid var(--warn);background:var(--surface);border-radius:8px;padding:16px 20px;color:var(--muted);font-size:15px}
+.note b{color:var(--ink)}
+table{width:100%;border-collapse:collapse;font-size:14.5px;background:var(--surface);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+th,td{text-align:left;padding:11px 16px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:12.5px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);background:var(--bg)}
+tr:last-child td{border-bottom:0}
+td code{font-size:13px}
+.badge{display:inline-block;font-size:11.5px;font-weight:600;padding:2px 8px;border-radius:99px;border:1px solid var(--warn);color:var(--warn);vertical-align:middle;margin-left:6px}
+footer{border-top:1px solid var(--line);padding:32px 0 56px;color:var(--muted);font-size:14px;display:flex;flex-wrap:wrap;gap:12px 24px;justify-content:space-between}
+@media(max-width:760px){.tier,.two{grid-template-columns:1fr}.hero{padding-top:36px}nav .links{gap:14px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <nav>
+    <a class="logo" href="#">Micro<span>OS</span></a>
+    <div class="links">
+      <a href="#how">How it works</a>
+      <a href="#gateway">Gateway</a>
+      <a href="#safety">Safety</a>
+      <a href="#run">Run it</a>
+      <a href="https://github.com/AppunikCompany/micro-os">GitHub</a>
+    </div>
+  </nav>
+
+  <header class="hero">
+    <div class="eyebrow">Open source · Python · FastAPI</div>
+    <h1>A shared browser pool for your agents.</h1>
+    <p class="lede">Many agent-controlled browser boxes on one small Linux server. Real Chromium where a site demands it, a cheap HTTP-and-parse tier where it doesn't. Other apps borrow a slot as a normal Playwright <code>Browser</code>.</p>
+    <div class="cta">
+      <a class="btn primary" href="#run">Run it in 2 minutes</a>
+      <a class="btn" href="https://github.com/AppunikCompany/micro-os">View on GitHub</a>
+    </div>
+    <div class="stats">
+      <div class="stat"><b>~57%</b><span>of pages usable without a browser (112-URL sample)</span></div>
+      <div class="stat"><b>~260 MB</b><span>per busy Chromium context, measured on Linux</span></div>
+      <div class="stat"><b>~1%</b><span>of a screenshot's tokens for the agent-readable view</span></div>
+      <div class="stat"><b>4 GB</b><span>fits roughly 10 slots with headroom</span></div>
+    </div>
+  </header>
+
+  <section id="how">
+    <h2>A spawn is a record, not a process.</h2>
+    <p class="sub">Nothing runs until a spawn leases a worker. That is why hundreds of spawns fit on a small machine: idle ones cost a SQLite row.</p>
+    <div class="tier">
+      <div class="card"><span class="tag">fast tier</span><h3>httpx + parse</h3><p>Pages that don't need JavaScript are fetched and read with no browser at all. Pages that do are reported as needing one, not guessed at.</p></div>
+      <div class="card"><span class="tag">browser pool</span><h3>N Chromium contexts</h3><p>Everything else, leased LRU. Idle spawns are evicted first and restored from disk, including logins.</p></div>
+      <div class="card"><span class="tag">REPL</span><h3>Namespace only</h3><p>A Python pane per spawn. Your variables persist between runs; handles like <code>page</code> are rebound each time.</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Two views of the same box.</h2>
+    <p class="sub">Humans get pixels. Agents get structure.</p>
+    <div class="two">
+      <div>
+        <ul class="ticks">
+          <li><b>Pixels:</b> a live CDP screencast you can click and type into. Log in by hand once; cookies persist across eviction, restart and redeploy.</li>
+          <li><b>Semantic:</b> a numbered list of what's on the page, read from Chromium's live DOM.</li>
+          <li><b>Takeover:</b> pause a spawn so a person can clear a CAPTCHA, then resume.</li>
+        </ul>
+      </div>
+<pre><span class="c"># what an agent reads</span>
+url: https://app.notion.com/login
+title: Notion - Log in
+
+[2]  input   "Enter your email address..."
+[3]  button  "Continue"
+[4]  button  "Google"</pre>
+    </div>
+  </section>
+
+  <section id="gateway">
+    <h2>Lend browsers to other apps.</h2>
+    <p class="sub">Run browser jobs from your app without launching Chromium inside it. Reserve a lease, connect over CDP, give it back.</p>
+    <div class="two">
+<pre><span class="c">// reserve a slot (queues up to wait_s, 429 if none frees)</span>
+const { lease_id, ws_path } = await (await fetch(
+  `${MICROOS}/api/cdp/leases`,
+  { method: "POST", headers: H,
+    body: JSON.stringify({ label: "my-job" }) }
+)).json();
+
+const browser = await chromium.connectOverCDP(
+  `ws://…:8099${ws_path}`, { headers: H });
+<span class="c">// …normal Playwright…</span>
+await browser.close();
+await fetch(`${MICROOS}/api/cdp/leases/${lease_id}`,
+  { method: "DELETE", headers: H });</pre>
+      <div>
+        <p style="margin-top:0"><b>Verified, not assumed:</b></p>
+        <ul class="ticks">
+          <li><code>recordVideo</code> over the gateway produces a real WebM</li>
+          <li>A client crash frees its slot and leaves zero contexts behind</li>
+          <li>A full pool returns a clear 429 instead of hanging</li>
+          <li>If Chromium crashes it relaunches; <code>/healthz</code> reports 503 until it's back</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section id="safety">
+    <h2>Built to be run next to your other services.</h2>
+    <p class="sub">The Python pane is arbitrary code on top of logged-in sessions, so the defaults are strict.</p>
+    <div class="grid">
+      <div class="card"><h3>Fails closed</h3><p>Refuses to start without <code>MICROOS_TOKEN</code>. Tokens are redacted from access logs.</p></div>
+      <div class="card"><h3>No private-network reach</h3><p>Every fetch, every redirect hop and every browser request is refused if it targets private, loopback, link-local or CGNAT addresses, via a local egress proxy that defeats DNS rebinding.</p></div>
+      <div class="card"><h3>Worker mode</h3><p><code>MICROOS_MODE=worker</code> serves only health, the lease gateway and reads. No REPL, no personal sessions in the same browser.</p></div>
+      <div class="card"><h3>Encrypted login vault</h3><p>Saved sessions are <code>0600</code> and encrypted at rest with <code>MICROOS_VAULT_KEY</code>, scoped per tenant.</p></div>
+    </div>
+    <p style="height:20px;margin:0"></p>
+    <div class="note"><b>Honest limits.</b> The token is a trust boundary between MicroOS and your apps, not between two apps sharing one MicroOS. Only lend slots to software you trust. Stealth and proxy rotation reduce common tells; they don't beat top-tier bot detection. For sites that fight bots, use their API.</div>
+  </section>
+
+  <section>
+    <h2>Optional toolkit <span class="badge">experimental</span></h2>
+    <p class="sub">Built on the same primitives. Each piece is opt-in, and the pluggable ones hold no API keys: MicroOS POSTs to an endpoint you configure.</p>
+    <table>
+      <tr><th>Capability</th><th>What it does</th></tr>
+      <tr><td><b>Record &amp; replay</b></td><td>Capture a spawn's actions as a named flow; replay without an LLM, re-finding elements by role and label.</td></tr>
+      <tr><td><b>Login vault + forking</b></td><td>Save a session once; fan it out to N independent spawns.</td></tr>
+      <tr><td><b>Change monitoring</b></td><td>Poll a page on the fast tier, diff it, post changes to a webhook.</td></tr>
+      <tr><td><b>Identity profiles</b></td><td>Self-consistent UA, locale, timezone, viewport and WebGL presets, with quarantine for burned identities.</td></tr>
+      <tr><td><b>Vision fallback &amp; agent loop</b></td><td>Click by description; observe-decide-act toward a goal using a model you host.</td></tr>
+      <tr><td><b>Worker mesh</b></td><td>Route the next lease to the least-loaded healthy worker.</td></tr>
+    </table>
+  </section>
+
+  <section id="run">
+    <h2>Run it.</h2>
+    <p class="sub">Docker is the quick path. Reach the port over Tailscale or an SSH tunnel; don't publish it.</p>
+<pre><span class="c"># docker</span>
+MICROOS_TOKEN=$(openssl rand -hex 24) docker compose up --build
+<span class="c"># then open http://127.0.0.1:8099/?token=&lt;token&gt;</span>
+
+<span class="c"># measure your own box before you set MICROOS_MAX_CONTEXTS</span>
+python bench.py --contexts 4 --heavy</pre>
+    <p class="sub" style="margin-top:20px">Use it from any MCP agent with the bundled connector (<code>read_page</code>, <code>open</code>, <code>act</code>, <code>read</code>, <code>close</code>), or call the HTTP API directly. Deploys on Railway with the included <code>railway.json</code>.</p>
+    <div class="cta"><a class="btn primary" href="https://github.com/AppunikCompany/micro-os">Read the docs on GitHub</a></div>
+  </section>
+
+  <footer>
+    <span>MicroOS · open source</span>
+    <span><a href="https://github.com/AppunikCompany/micro-os">GitHub</a> · <a href="https://github.com/AppunikCompany/micro-os/blob/main/LICENSE">License</a></span>
+  </footer>
+</div>
+</body>
+</html>
