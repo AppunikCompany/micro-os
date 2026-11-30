@@ -14,6 +14,11 @@ WORKDIR /srv
 COPY requirements.txt .
 # --only-shell installs just chromium-headless-shell (~340 MB) instead of it plus
 # the full headed Chromium (~640 MB) that a headless server never launches.
+# libatomic1 FIRST: python:3.12-slim lacks libatomic.so.1, and Playwright's
+# bundled node driver needs it to even start (it drives `--with-deps` itself,
+# so it must be installed before that can run) — without it this step exits 127.
+RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 \
+ && rm -rf /var/lib/apt/lists/*
 RUN pip install -r requirements.txt \
  && playwright install --with-deps --only-shell chromium \
  && rm -rf /var/lib/apt/lists/* /root/.cache
