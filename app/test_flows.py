@@ -52,5 +52,25 @@ d3 = {"role": "button", "label": "Sign In", "href": "", "name": ""}
 page3 = [{"i": 3, "role": "button", "label": "Sign In with Google", "x": 1, "y": 1}]
 check(flows.resolve(d3, page3)["i"] == 3, "label-contains as last resort")
 
+# ---- encryption at rest (typed text must not sit in plaintext) ----
+import os, json  # noqa: E402
+import vault  # noqa: E402
+importlib.reload(vault); importlib.reload(flows)
+os.environ["MICROOS_VAULT_KEY"] = "test-passphrase"
+res = flows.save("acme", "login", [{"op": "act", "action": "fill", "text": "hunter2-not-a-password"}])
+raw = (Path(tmp) / "flows" / "acme" / "login.json").read_bytes()
+check(res["encrypted"] and raw.startswith(b"FERNET1\n") and b"hunter2" not in raw, "flow is encrypted at rest when a vault key is set")
+check(flows.load("acme", "login")["steps"][0]["text"] == "hunter2-not-a-password", "encrypted flow round-trips")
+check(flows.listing("acme")[0]["steps"] == 1, "listing reads encrypted flows")
+os.environ.pop("MICROOS_VAULT_KEY")
+try:
+    flows.load("acme", "login"); check(False, "encrypted flow without key should refuse")
+except RuntimeError:
+    check(True, "encrypted flow without the key refuses to load (no silent garbage)")
+(Path(tmp) / "flows" / "acme" / "old.json").write_text(json.dumps({"name": "old", "steps": [{"op": "goto", "url": "x"}]}))
+os.environ["MICROOS_VAULT_KEY"] = "test-passphrase"
+check(flows.load("acme", "old")["steps"][0]["url"] == "x", "pre-existing plaintext flows still load after a key is set")
+os.environ.pop("MICROOS_VAULT_KEY")
+
 print("ALL PASS" if not fails else f"{fails} FAILED")
 sys.exit(1 if fails else 0)

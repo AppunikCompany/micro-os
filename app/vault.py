@@ -47,6 +47,44 @@ def _fernet():
     return Fernet(base64.urlsafe_b64encode(digest))
 
 
+_MAGIC = b"FERNET1\n"
+
+
+def seal(raw: bytes, what: str = "sessions") -> tuple[bytes, bool]:
+    """Encrypt `raw` when MICROOS_VAULT_KEY is set. Returns (blob, encrypted).
+    Shared by anything credential-bearing that lands on disk (vault, flows)."""
+    global _warned
+    f = _fernet()
+    if f:
+        return _MAGIC + f.encrypt(raw), True
+    if not _warned:
+        print(f"[vault] storing {what} UNENCRYPTED (set MICROOS_VAULT_KEY to encrypt)")
+        _warned = True
+    return raw, False
+
+
+def unseal(data: bytes, name: str = "entry") -> bytes:
+    """Inverse of seal(). Plaintext files pass through, so enabling a key later
+    doesn't strand existing entries; they're re-encrypted on next write."""
+    if not data.startswith(_MAGIC):
+        return data
+    f = _fernet()
+    if not f:
+        raise RuntimeError(f"{name} is encrypted but MICROOS_VAULT_KEY is not set")
+    return f.decrypt(data[len(_MAGIC):])
+
+
+def write_private(path: Path, blob: bytes) -> None:
+    """Atomic 0600 write: a crash mid-write can't leave a truncated file."""
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_bytes(blob)
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    tmp.replace(path)
+
+
 def _safe(name: str) -> str:
     s = re.sub(r"[^a-zA-Z0-9_.-]+", "_", name.strip())[:80].strip("._")
     if not s:
@@ -65,36 +103,17 @@ def _tenant_dir(tenant: str) -> Path:
 
 
 def save(tenant: str, name: str, storage_state: dict, url: str = "") -> dict:
-    global _warned
-    f = _fernet()
     entry = {"created": time.time(), "url": url, "storage_state": storage_state}
-    raw = json.dumps(entry).encode()
     path = _tenant_dir(tenant) / f"{_safe(name)}.json"
-    if f:
-        blob = b"FERNET1\n" + f.encrypt(raw)
-        path.write_bytes(blob)
-    else:
-        if not _warned:
-            print("[vault] storing sessions UNENCRYPTED (set MICROOS_VAULT_KEY to encrypt)")
-            _warned = True
-        path.write_bytes(raw)
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
-    return {"name": _safe(name), "url": url, "created": entry["created"], "encrypted": bool(f)}
+    blob, encrypted = seal(json.dumps(entry).encode())
+    write_private(path, blob)
+    return {"name": _safe(name), "url": url, "created": entry["created"], "encrypted": encrypted}
 
 
 def _read(path: Path) -> dict | None:
     if not path.exists():
         return None
-    data = path.read_bytes()
-    if data.startswith(b"FERNET1\n"):
-        f = _fernet()
-        if not f:
-            raise RuntimeError(f"{path.name} is encrypted but MICROOS_VAULT_KEY is not set")
-        data = f.decrypt(data[len(b"FERNET1\n"):])
-    return json.loads(data)
+    return json.loads(unseal(path.read_bytes(), path.name))
 
 
 def load(tenant: str, name: str) -> dict | None:

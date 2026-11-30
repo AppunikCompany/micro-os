@@ -275,7 +275,10 @@ MicroOS POSTs to an endpoint you configure and speaks a small JSON contract.
 `POST /api/spawns/{id}/save-flow {"name": …}`. `POST /api/flows/{name}/run`
 replays it on a fresh spawn, re-finding each element by a stable descriptor
 (role+label, then href/name, then label-contains) so flows survive layout drift.
-Accepts a `url` override and a `session` to replay logged in.
+Accepts a `url` override and a `session` to replay logged in. Replay **stops at the
+first step that fails** (a missed element never lets a later click run). Flows are
+encrypted at rest with `MICROOS_VAULT_KEY`, and password fields are never recorded:
+pass them at replay as `{"vars": {"Password": "…"}}`.
 
 **State forking.** `POST /api/vault/{name}/fork {"count": N}` fans one saved
 login into N spawns, each with its own copy of the session — log in once, then
@@ -298,7 +301,9 @@ quarantines a burned identity so `/api/profiles/pick` hands out a fresh one.
 
 **Human-in-the-loop takeover.** `POST /api/spawns/{id}/pause` pins the spawn and
 (with `{"wait": true}`) holds the call open until a human clears a CAPTCHA/OTP in
-the live view (`/s/{id}`) and hits `POST /api/spawns/{id}/resume`.
+the live view (`/s/{id}`) and hits `POST /api/spawns/{id}/resume`. A wait that times out releases the pin
+(`"keep": true` to hold it), and any pause expires after `MICROOS_PAUSE_MAX_S`
+(default 1800). Pauses belong to the tenant that made them.
 
 **Vision fallback.** When the DOM can't name a target,
 `{"action": "click", "vision": "the blue Submit button"}` screenshots the page,
@@ -318,6 +323,12 @@ routes, it doesn't proxy). `POST /api/mesh/autoscale` asks the provisioner at
 `GET /api/usage` meters billable events per tenant against a rate card.
 
 ## Access control
+
+**Operators vs tenants.** Cross-tenant endpoints (`/api/usage?all=true`,
+`/api/mesh`, `/api/mesh/autoscale`, `/api/cache/clear`) need an operator key. The
+single `MICROOS_TOKEN` and the no-auth laptop tenant are operators; in a multi-tenant
+setup mark one with `"admin": true` in `MICROOS_KEYS_FILE` or the bare `admin` flag
+inline (`MICROOS_KEYS="k1:ops:admin, k2:acme"`).
 
 Every request needs the token: `Authorization: Bearer …`, `?token=…`, or the
 cookie a browser receives on its first `?token=` visit (which then redirects to
@@ -397,6 +408,7 @@ fast and hermetic (the toolkit suites — `flows`, `fork`, `watches`, `cache`,
 | `MICROOS_CACHE` | on | shared content cache for cookieless fast-tier reads |
 | `MICROOS_CACHE_TTL` | 60 | seconds a cached page stays fresh |
 | `MICROOS_CACHE_ENTRIES` / `MICROOS_CACHE_BYTES` | 500 / 64 MB | cache size caps |
+| `MICROOS_PAUSE_MAX_S` | 1800 | longest a human-takeover pause may hold a slot |
 | `MICROOS_WATCH_MIN_INTERVAL` | 30 | floor on a watch's poll interval, seconds |
 | `MICROOS_IDENTITY_COOLDOWN_S` | 900 | how long a blocked identity profile is quarantined |
 | `MICROOS_VISION_URL` | — | locator endpoint for vision fallback (`{found,x,y}`) |

@@ -14,6 +14,7 @@ An optional webhook fires on pause so a human gets pinged with the link.
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 
 import httpx
@@ -21,8 +22,14 @@ import httpx
 import netguard
 
 
+# Longest any pause may hold a slot, whether or not anyone is waiting on it.
+MAX_PAUSE_S = float(os.getenv("MICROOS_PAUSE_MAX_S", "1800") or 1800)
+
+
 class Pause:
-    def __init__(self, sid: str, reason: str, view_url: str, webhook: str = "") -> None:
+    def __init__(self, sid: str, reason: str, view_url: str, webhook: str = "",
+                 tenant: str = "default") -> None:
+        self.tenant = tenant
         self.sid = sid
         self.reason = reason
         self.view_url = view_url
@@ -58,8 +65,9 @@ class Takeover:
     def get(self, sid: str) -> Pause | None:
         return self._paused.get(sid)
 
-    def pause(self, sid: str, reason: str, view_url: str, webhook: str = "") -> Pause:
-        p = Pause(sid, reason, view_url, webhook)
+    def pause(self, sid: str, reason: str, view_url: str, webhook: str = "",
+              tenant: str = "default") -> Pause:
+        p = Pause(sid, reason, view_url, webhook, tenant)
         self._paused[sid] = p
         return p
 
@@ -89,8 +97,15 @@ class Takeover:
         except asyncio.TimeoutError:
             return False
 
-    def listing(self) -> list[dict]:
-        return [p.info() for p in self._paused.values() if not p.event.is_set()]
+    def listing(self, tenant: str | None = None) -> list[dict]:
+        return [p.info() for p in self._paused.values()
+                if not p.event.is_set() and (tenant is None or p.tenant == tenant)]
+
+    def expired(self, now: float | None = None) -> list[str]:
+        """Sids paused longer than MAX_PAUSE_S with nobody having resumed them."""
+        now = now if now is not None else time.time()
+        return [sid for sid, p in self._paused.items()
+                if not p.event.is_set() and now - p.since > MAX_PAUSE_S]
 
 
 async def notify(webhook: str, payload: dict, *, transport=None) -> dict:

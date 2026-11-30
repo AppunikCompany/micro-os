@@ -4,14 +4,17 @@ An agent spends tokens and round-trips figuring out a task once (go here, click
 that, fill this, extract). Record those high-level steps as a named flow, then
 replay them with NO LLM in the loop -- fast and cheap for anything repeated.
 
-A flow is a list of steps: goto / act / extract / wait. Click/fill steps also
+A flow is a list of steps: goto / act. Click/fill steps also
 record a DESCRIPTOR of the element (role + label) so replay can re-find it on
 the current page even if its index shifted -- flows survive small drift. When a
 descriptor no longer matches, the step reports it instead of clicking the wrong
 thing.
 
-Flows are stored per tenant (like the vault). Executing a flow is done by
-main.py, which owns the browser; this module is the store + the step model +
+Flows are stored per tenant (like the vault) and, because a fill step can carry
+typed text, are encrypted at rest with MICROOS_VAULT_KEY exactly as the vault is.
+Password fields are never recorded: the step is marked `secret` and the text is
+supplied at replay time (`vars`, keyed by the field's label), so it never touches
+disk. Executing a flow is done by main.py, which owns the browser; this module is the store + the step model +
 the recorder + the pure descriptor matcher.
 """
 
@@ -23,6 +26,7 @@ import re
 import time
 from pathlib import Path
 
+import vault
 from registry import DATA
 
 FLOWS_DIR = DATA / "flows"
@@ -58,24 +62,24 @@ class Recorder:
 def save(tenant: str, name: str, steps: list[dict]) -> dict:
     flow = {"name": _safe(name), "created": time.time(), "steps": steps}
     path = _dir(tenant) / f"{_safe(name)}.json"
-    path.write_text(json.dumps(flow, indent=2))
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
-    return {"name": flow["name"], "steps": len(steps), "created": flow["created"]}
+    blob, encrypted = vault.seal(json.dumps(flow, indent=2).encode(), "flows")
+    vault.write_private(path, blob)
+    return {"name": flow["name"], "steps": len(steps), "created": flow["created"],
+            "encrypted": encrypted}
 
 
 def load(tenant: str, name: str) -> dict | None:
     path = _dir(tenant) / f"{_safe(name)}.json"
-    return json.loads(path.read_text()) if path.exists() else None
+    if not path.exists():
+        return None
+    return json.loads(vault.unseal(path.read_bytes(), path.name))
 
 
 def listing(tenant: str) -> list[dict]:
     out = []
     for path in sorted(_dir(tenant).glob("*.json")):
         try:
-            f = json.loads(path.read_text())
+            f = json.loads(vault.unseal(path.read_bytes(), path.name))
             out.append({"name": path.stem, "steps": len(f.get("steps", [])), "created": f.get("created")})
         except Exception:  # noqa: BLE001
             out.append({"name": path.stem, "steps": None, "created": None})

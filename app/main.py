@@ -44,6 +44,7 @@ import profiles as profiles_mod  # noqa: E402
 import py_exec  # noqa: E402
 import semantic  # noqa: E402
 import takeover as takeover_mod  # noqa: E402
+import tenants  # noqa: E402
 import usage  # noqa: E402
 import vision  # noqa: E402
 import watches  # noqa: E402
@@ -65,6 +66,15 @@ watcher = watches.Scheduler()
 quarantine = profiles_mod.Quarantine()
 takeover = takeover_mod.Takeover()
 mesh = mesh_mod.Mesh.from_env()
+
+def require_admin(req: Request) -> str:
+    """403 unless the caller's tenant is an operator. Guards endpoints that
+    expose or affect every tenant (all-tenant usage, mesh, cache)."""
+    tenant = req.scope.get("microos_tenant", "default")
+    if not tenants.registry().is_admin(tenant):
+        raise HTTPException(403, "operator only: this key is not an admin tenant")
+    return tenant
+
 
 # Last agent-readable snapshot per spawn, so /act can map an element ref to
 # its click coordinates without the caller tracking geometry.
@@ -116,13 +126,20 @@ async def lifespan(app: FastAPI):
     await pool.start()
     gateway.start()
     mesh_task = None
+    reaper_task = None
     if not worker_mode():
+        for row in reg.list():  # pauses are in-memory: none survive a restart
+            if row["status"] == "paused":
+                reg.update(row["id"], status="idle")
+        reaper_task = asyncio.get_running_loop().create_task(_pause_reaper_loop())
         watcher.start()
         if mesh.enabled:
             mesh_task = asyncio.get_running_loop().create_task(_mesh_refresh_loop())
     yield
     if mesh_task:
         mesh_task.cancel()
+    if reaper_task:
+        reaper_task.cancel()
     await watcher.stop()
     await gateway.stop()
     for sid in list(_ns_cache):
@@ -241,6 +258,25 @@ async def release_spawn(sid: str) -> dict:
 
 
 # ---- human-in-the-loop takeover ---------------------------------------
+def _release_pause(sid: str, note: str) -> None:
+    """Resume + unpin + restore status. Shared by resume, timeout and expiry."""
+    p = takeover.resume(sid, note)
+    if p:
+        pool.pin(sid, -1)
+        if reg.get(sid):
+            reg.update(sid, status="leased")
+            reg.log(sid, "resume", note or "resumed")
+
+
+def _own_pause(req: Request, sid: str):
+    """The pause for `sid` if this caller may touch it (same tenant, or operator)."""
+    p = takeover.get(sid)
+    tenant = req.scope.get("microos_tenant", "default")
+    if p and p.tenant != tenant and not tenants.registry().is_admin(tenant):
+        raise HTTPException(404, "spawn is not paused")  # don't reveal other tenants' spawns
+    return p
+
+
 @app.post("/api/spawns/{sid}/pause")
 async def pause_spawn(sid: str, req: Request) -> dict:
     """Hand a spawn to a human (CAPTCHA, OTP, a wall the agent can't pass).
@@ -248,14 +284,19 @@ async def pause_spawn(sid: str, req: Request) -> dict:
     Pins the lease so the pool won't evict it, optionally pings a webhook with
     the live-view link, and -- when the caller asks to wait -- holds the request
     open until a human resumes, so the agent's call returns only once the step
-    is done. The person drives the browser at the returned view_url."""
+    is done. If the wait times out the pause is released (slot unpinned) unless
+    the caller sets "keep": true. Unattended pauses expire after
+    MICROOS_PAUSE_MAX_S so a forgotten one can't hold a slot forever."""
     if not reg.get(sid):
         raise HTTPException(404, "no such spawn")
+    if takeover.is_paused(sid):
+        raise HTTPException(409, "spawn is already paused")
     body = await req.json() if await req.body() else {}
     reason = str(body.get("reason", "manual step needed"))
     webhook = str(body.get("webhook", ""))
     view_url = f"/s/{sid}"
-    p = takeover.pause(sid, reason, view_url, webhook)
+    tenant = req.scope.get("microos_tenant", "default")
+    p = takeover.pause(sid, reason, view_url, webhook, tenant=tenant)
     pool.pin(sid)  # don't evict a spawn a human is about to drive
     reg.update(sid, status="paused")
     reg.log(sid, "pause", f"handed to a human: {reason}")
@@ -264,8 +305,14 @@ async def pause_spawn(sid: str, req: Request) -> dict:
         delivered = await takeover_mod.notify(
             webhook, {"event": "takeover", "sid": sid, "reason": reason, "view_url": view_url})
     if bool(body.get("wait")):
-        timeout = float(body.get("timeout", 300))
+        try:
+            asked = float(body.get("timeout", 300))
+        except (TypeError, ValueError):
+            asked = 300.0
+        timeout = max(1.0, min(asked, takeover_mod.MAX_PAUSE_S))
         resumed = await takeover.wait(sid, timeout)
+        if not resumed and not bool(body.get("keep")):
+            _release_pause(sid, "wait timed out; released")
         return {**p.info(), "resumed": resumed, "webhook": delivered,
                 "timed_out": not resumed}
     return {**p.info(), "webhook": delivered}
@@ -275,19 +322,35 @@ async def pause_spawn(sid: str, req: Request) -> dict:
 async def resume_spawn(sid: str, req: Request) -> dict:
     """A human (or a tool on their behalf) signals the manual step is done."""
     body = await req.json() if await req.body() else {}
-    p = takeover.resume(sid, str(body.get("note", "")))
-    if not p:
+    _own_pause(req, sid)
+    note = str(body.get("note", ""))
+    if not takeover.is_paused(sid):
         raise HTTPException(409, "spawn is not paused")
-    pool.pin(sid, -1)
-    reg.update(sid, status="leased")
-    reg.log(sid, "resume", f"human resumed{(': ' + p.note) if p.note else ''}")
-    return p.info()
+    _release_pause(sid, f"human resumed{(': ' + note) if note else ''}")
+    return takeover.get(sid).info()
 
 
 @app.get("/api/takeovers")
-async def takeovers_list() -> dict:
-    """Spawns currently waiting on a human."""
-    return {"paused": takeover.listing()}
+async def takeovers_list(req: Request) -> dict:
+    """Spawns currently waiting on a human (your tenant's; operators see all)."""
+    tenant = req.scope.get("microos_tenant", "default")
+    if tenants.registry().is_admin(tenant):
+        return {"paused": takeover.listing()}
+    return {"paused": takeover.listing(tenant=tenant)}
+
+
+async def _pause_reaper_loop() -> None:
+    """Release pauses nobody resumed, so a forgotten takeover can't pin a slot."""
+    while True:
+        try:
+            for sid in takeover.expired():
+                _release_pause(sid, "pause expired; released")
+        except Exception as e:  # noqa: BLE001
+            print(f"[takeover] reaper failed: {e}")
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            break
 
 
 @app.get("/api/spawns/{sid}/frame.jpg")
@@ -518,7 +581,20 @@ async def act(sid: str, req: Request) -> dict:
                 else:
                     step["descriptor"] = flows.descriptor_of(el)
             if action in ("fill", "type"):
-                step["text"] = text
+                secret = (action == "fill" and (el or {}).get("type") == "password")
+                if action == "type":
+                    try:
+                        secret = bool(await page.evaluate(
+                            "document.activeElement && document.activeElement.type === 'password'"))
+                    except Exception:  # noqa: BLE001
+                        secret = False
+                if secret:
+                    # Never write a password to disk: replay takes it as a var.
+                    n = sum(1 for st in _recorders[sid].steps if st.get("secret"))
+                    step["secret"] = True
+                    step["var"] = (step.get("descriptor") or {}).get("label") or f"secret{n + 1}"
+                else:
+                    step["text"] = text
             if action == "key":
                 step["key"] = key
             if action == "scroll":
@@ -873,12 +949,17 @@ async def flows_run(name: str, req: Request) -> dict:
         if state is not None:
             pool.preload_session(sid, state)
     trace: list[dict] = []
+    fvars = body.get("vars") if isinstance(body.get("vars"), dict) else {}
     try:
+        # Stop at the first step that fails: running on after a miss could
+        # click "Submit" on a form whose fields never got filled.
         for i, step in enumerate(flow["steps"]):
             op = step.get("op")
             try:
                 if op == "goto":
-                    url = step["url"]
+                    url = step.get("url")
+                    if not url:
+                        raise HTTPException(400, "goto step has no url")
                     # First goto can be overridden by the caller (run the same flow on another URL).
                     if i == 0 and body.get("url"):
                         url = str(body["url"])
@@ -890,6 +971,12 @@ async def flows_run(name: str, req: Request) -> dict:
                         raise HTTPException(409, "flow acts before opening a browser page")
                     lease = await pool.lease(sid)
                     action = step.get("action", "")
+                    text = str(step.get("text", ""))
+                    if step.get("secret"):
+                        var = str(step.get("var", ""))
+                        if var not in fvars:
+                            raise HTTPException(400, f"flow needs a secret: pass vars[{var!r}]")
+                        text = str(fvars[var])
                     el = None
                     if action in ("click", "fill"):
                         if step.get("vision"):
@@ -900,26 +987,29 @@ async def flows_run(name: str, req: Request) -> dict:
                             _last_snapshot[sid] = snap
                             el = flows.resolve(step.get("descriptor", {}), snap.get("elements", []))
                             if not el:
-                                trace.append({"op": "act", "action": action, "ok": False,
-                                              "error": f"couldn't find {step.get('descriptor', {}).get('label','?')!r} on the page"})
-                                continue
-                    await _apply_action(lease.page, action, el, str(step.get("text", "")),
+                                raise HTTPException(
+                                    409, f"couldn't find {step.get('descriptor', {}).get('label', '?')!r} on the page")
+                    await _apply_action(lease.page, action, el, text,
                                         str(step.get("key", "Enter")), int(step.get("dy", 600)),
                                         bool(step.get("humanize")))
                     await lease.page.wait_for_timeout(400)
                     trace.append({"op": "act", "action": action, "ok": True})
                 else:
-                    trace.append({"op": op, "ok": False, "error": "unknown step"})
+                    raise HTTPException(400, f"unknown step {op!r}")
             except HTTPException as e:
-                trace.append({"op": op, "ok": False, "error": e.detail})
+                trace.append({"step": i, "op": op, "ok": False, "error": e.detail})
+                break
+            except Exception as e:  # noqa: BLE001
+                trace.append({"step": i, "op": op, "ok": False, "error": f"{type(e).__name__}: {e}"[:200]})
                 break
         # Final page view.
         final = ""
         if sid in pool.active():
             lease = await pool.lease(sid)
             final = semantic.render(await semantic.snapshot_settled(lease.page))
-        return {"flow": name, "steps_run": len(trace),
-                "ok": all(t.get("ok") for t in trace), "trace": trace, "page": final}
+        return {"flow": name, "steps_run": len(trace), "steps_total": len(flow["steps"]),
+                "ok": len(trace) == len(flow["steps"]) and all(t.get("ok") for t in trace),
+                "trace": trace, "page": final}
     finally:
         await pool.release(sid)
         reg.delete(sid)
@@ -1021,6 +1111,7 @@ async def usage_view(req: Request, month: str | None = None, all: bool = False) 
     """Metered usage and an estimated cost. By default the caller's own tenant;
     all=true returns every tenant with totals (operator view)."""
     if all:
+        require_admin(req)
         return usage.all_summary(month)
     return usage.summary(req.scope.get("microos_tenant", "default"), month)
 
@@ -1031,8 +1122,9 @@ async def dashboard() -> str:
 
 
 @app.get("/api/mesh")
-async def mesh_stats() -> dict:
-    """Worker mesh view: per-node free slots and overall utilization."""
+async def mesh_stats(req: Request) -> dict:
+    """Worker mesh view: per-node free slots and overall utilization. Operator only."""
+    require_admin(req)
     return mesh.stats()
 
 
@@ -1051,8 +1143,9 @@ async def mesh_pick() -> dict:
 
 
 @app.post("/api/mesh/autoscale")
-async def mesh_autoscale() -> dict:
-    """Run one autoscale decision now via the configured provisioner."""
+async def mesh_autoscale(req: Request) -> dict:
+    """Run one autoscale decision now via the configured provisioner. Operator only."""
+    require_admin(req)
     if not mesh.enabled:
         raise HTTPException(409, "no mesh configured; set MICROOS_URLS")
     await mesh.refresh()
@@ -1084,7 +1177,9 @@ async def stats() -> JSONResponse:
 
 
 @app.post("/api/cache/clear")
-async def cache_clear() -> dict:
-    """Drop the shared content cache (e.g. to force-refresh after a known change)."""
+async def cache_clear(req: Request) -> dict:
+    """Drop the shared content cache (e.g. to force-refresh after a known change).
+    Operator only: the cache is shared, so one tenant clearing it hits everyone."""
+    require_admin(req)
     cache.clear()
     return {"ok": True, "cache": cache.stats()}
