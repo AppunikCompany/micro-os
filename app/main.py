@@ -179,6 +179,12 @@ def row_json(r) -> dict:
 
 # ---- pages ------------------------------------------------------------
 @app.get("/", response_class=HTMLResponse)
+async def site() -> str:
+    """Public marketing page (no token). The spawn UI is at /app."""
+    return (STATIC / "site.html").read_text()
+
+
+@app.get("/app", response_class=HTMLResponse)
 async def index() -> str:
     return (STATIC / "index.html").read_text()
 

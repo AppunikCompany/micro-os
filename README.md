@@ -8,13 +8,20 @@ a live screen you can click, and an agent-readable view of the page. Other
 programs can also borrow a browser from the pool as a normal Playwright
 `Browser`.
 
+## Hosted
+
+A hosted instance runs at **https://microos.appunik.space**: the marketing page
+is public at `/`, and the app and API sit behind a token (`/app`, `/api/...`).
+Self-hosting is free and MIT-licensed; the hosted version is the same software,
+operated for you.
+
 ## Run it
 
 ```bash
 MICROOS_TOKEN=$(openssl rand -hex 24) docker compose up --build
 ```
 
-Then open `http://127.0.0.1:8099/?token=<token>` (a cookie keeps you signed in
+Then open `http://127.0.0.1:8099/app?token=<token>` (a cookie keeps you signed in
 after that). For access from your other devices, reach that port over
 Tailscale or an SSH tunnel — do **not** publish it. The Python pane is
 arbitrary code execution on top of your logged-in browser sessions.

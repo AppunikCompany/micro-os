@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="canonical" href="https://microos.appunik.space/">
 <title>MicroOS — a shared browser pool for agents</title>
 <meta name="description" content="Many agent-controlled browser boxes on one small Linux server. Real Chromium where a site demands it, a cheap HTTP+parse tier where it doesn't. Open source.">
 <meta property="og:title" content="MicroOS — a shared browser pool for agents">
@@ -77,8 +78,10 @@ footer{border-top:1px solid var(--line);padding:32px 0 56px;color:var(--muted);f
       <a href="#how">How it works</a>
       <a href="#gateway">Gateway</a>
       <a href="#safety">Safety</a>
-      <a href="#run">Run it</a>
+      <a href="#cloud">Cloud</a>
+      <a href="#run">Self-host</a>
       <a href="https://github.com/AppunikCompany/micro-os">GitHub</a>
+      <a href="/app">Open app</a>
     </div>
   </nav>
 
@@ -87,7 +90,8 @@ footer{border-top:1px solid var(--line);padding:32px 0 56px;color:var(--muted);f
     <h1>A shared browser pool for your agents.</h1>
     <p class="lede">Many agent-controlled browser boxes on one small Linux server. Real Chromium where a site demands it, a cheap HTTP-and-parse tier where it doesn't. Other apps borrow a slot as a normal Playwright <code>Browser</code>.</p>
     <div class="cta">
-      <a class="btn primary" href="#run">Run it in 2 minutes</a>
+      <a class="btn primary" href="#cloud">Use the hosted version</a>
+      <a class="btn" href="#run">Self-host in 2 minutes</a>
       <a class="btn" href="https://github.com/AppunikCompany/micro-os">View on GitHub</a>
     </div>
     <div class="stats">
@@ -185,12 +189,26 @@ await fetch(`${MICROOS}/api/cdp/leases/${lease_id}`,
     </table>
   </section>
 
+  <section id="cloud">
+    <h2>Self-host it, or let us run it.</h2>
+    <p class="sub">The core is MIT-licensed and free to run yourself. MicroOS Cloud is the same software, hosted at <code>microos.appunik.space</code>, so you don't operate Chromium, proxies or workers.</p>
+    <table>
+      <tr><th></th><th>Self-host</th><th>MicroOS Cloud</th></tr>
+      <tr><td><b>Browser pool, fast tier, CDP gateway</b></td><td>Yes</td><td>Yes</td></tr>
+      <tr><td><b>Toolkit (flows, vault, watches, profiles)</b></td><td>Yes</td><td>Yes</td></tr>
+      <tr><td><b>Servers, updates, scaling</b></td><td>You run them</td><td>We run them</td></tr>
+      <tr><td><b>Per-tenant API keys, quotas, usage metering</b></td><td>Configure yourself</td><td>Managed for you</td></tr>
+      <tr><td><b>Support</b></td><td>GitHub issues</td><td>Priority, by arrangement</td></tr>
+    </table>
+    <div class="cta"><a class="btn primary" href="https://github.com/AppunikCompany/micro-os/issues/new?title=MicroOS%20Cloud%20access">Request Cloud access</a><a class="btn" href="/app">Open the app</a></div>
+  </section>
+
   <section id="run">
-    <h2>Run it.</h2>
+    <h2>Self-host.</h2>
     <p class="sub">Docker is the quick path. Reach the port over Tailscale or an SSH tunnel; don't publish it.</p>
 <pre><span class="c"># docker</span>
 MICROOS_TOKEN=$(openssl rand -hex 24) docker compose up --build
-<span class="c"># then open http://127.0.0.1:8099/?token=&lt;token&gt;</span>
+<span class="c"># then open http://127.0.0.1:8099/app?token=&lt;token&gt;</span>
 
 <span class="c"># measure your own box before you set MICROOS_MAX_CONTEXTS</span>
 python bench.py --contexts 4 --heavy</pre>
@@ -199,7 +217,7 @@ python bench.py --contexts 4 --heavy</pre>
   </section>
 
   <footer>
-    <span>MicroOS · open source</span>
+    <span>MicroOS · open source · <a href="https://microos.appunik.space">microos.appunik.space</a></span>
     <span><a href="https://github.com/AppunikCompany/micro-os">GitHub</a> · <a href="https://github.com/AppunikCompany/micro-os/blob/main/LICENSE">License</a></span>
   </footer>
 </div>

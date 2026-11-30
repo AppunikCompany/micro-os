@@ -23,6 +23,7 @@ import tenants
 TOKEN = os.getenv("MICROOS_TOKEN", "").strip()
 COOKIE = "microos_token"
 OPEN_PATHS = ("/static/", "/healthz")
+OPEN_EXACT = ("/",)  # the public marketing page; the app lives at /app
 
 
 def token_enabled() -> bool:
@@ -92,7 +93,7 @@ class TokenMiddleware:
             only = next(iter(reg.by_key.values()))
             scope["microos_tenant"] = only.id
             return await self.app(scope, receive, send)
-        if scope["path"].startswith(OPEN_PATHS):
+        if scope["path"] in OPEN_EXACT or scope["path"].startswith(OPEN_PATHS):
             return await self.app(scope, receive, send)
 
         token, from_query = _presented(scope)
